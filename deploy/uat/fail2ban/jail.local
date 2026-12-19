@@ -1,0 +1,57 @@
+# Sentinel UAT: /etc/fail2ban/jail.local (the same file on all four servers; web jails switched on per server)
+# Bans go into fail2ban's OWN nftables table (inet f2b-table). They never touch the iptables rules saved by
+# iptables-persistent (middleware, proxy) nor the PC's ufw rules, and `netfilter-persistent save` can't capture them.
+[DEFAULT]
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+bantime  = 1h
+bantime.increment = true          # repeat offenders: 1h, 2h, 4h ... up to 1 week
+bantime.maxtime = 1w
+findtime = 10m
+maxretry = 5
+# Never ban: loopback and the tunnel addresses. Add your admin/office IPs here (space separated).
+ignoreip = 127.0.0.1/8 ::1 172.31.0.0/16
+# Own public IP is never banned (ignoreself = true, the default). Never put another server's public IP here:
+# servers only talk to each other through the tunnels, which are already covered by 172.31.0.0/16.
+
+[sshd]
+enabled = true
+# backend = systemd               # uncomment on servers without /var/log/auth.log (the frontend); needs python3-systemd
+mode    = aggressive              # also failed key exchanges and pre-auth disconnects (scanners)
+maxretry = 4
+
+[recidive]                        # banned 3 times in a day -> banned on every port for a week
+enabled  = true
+bantime  = 1w
+findtime = 1d
+maxretry = 3
+
+# ---- web jails: only on servers with a PUBLIC nginx (frontend; middleware while its port 80 is open) ----
+[nginx-badbots-sentinel]          # scanner / attack-tool user agents: banned on the first request
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+filter   = nginx-badbots-sentinel
+maxretry = 1
+bantime  = 1d
+
+[nginx-botsearch]                 # probing for /wp-login.php, /phpmyadmin, /.env ... that return 404
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+maxretry = 3
+
+[nginx-bad-request]               # malformed requests (400). Needs fail2ban >= 1.0: NOT on Ubuntu 22.04 (0.11)
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+maxretry = 5
+
+[suricata-sentinel]               # every server: ban the source of a HIGH Suricata alert on the first hit, all ports
+enabled  = true
+logpath  = /var/log/suricata/eve.json
+filter   = suricata-sentinel
+banaction = nftables-allports
+maxretry = 1
+findtime = 1h
+bantime  = 1d

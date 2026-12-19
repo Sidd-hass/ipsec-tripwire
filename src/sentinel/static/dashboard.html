@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sentinel Controller</title>
+<style>
+ body{font:14px system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1d2433}
+ header{padding:14px 24px;background:#fff;border-bottom:1px solid #dde1e8;display:flex;gap:16px;align-items:center}
+ .pill{padding:6px 14px;border-radius:20px;font-weight:600}.ok{background:#e3f4e8;color:#17663a}.bad{background:#fde5e5;color:#a11d1d}
+ main{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px 24px}
+ section{background:#fff;border:1px solid #dde1e8;border-radius:8px;padding:14px;overflow:auto;max-height:75vh}
+ table{border-collapse:collapse;width:100%}td,th{padding:6px;border-bottom:1px solid #eef0f4;text-align:left;vertical-align:top;font-size:13px}
+ button{padding:5px 10px;border:1px solid #c3cad6;background:#fff;border-radius:6px;cursor:pointer}
+</style></head><body>
+<header><b>Sentinel controller</b><span id="st" class="pill">…</span>
+ <button onclick="post('/api/isolate',{reason:'manual from dashboard'})">Isolate now</button>
+ <button onclick="post('/api/release',{})">Release backend</button></header>
+<main><section><h3>Incidents</h3><table id="inc"></table></section>
+<section><h3>Events</h3><table id="ev"></table></section></main>
+<script>
+let tok=sessionStorage.tok||(sessionStorage.tok=prompt('Admin token'));
+const H={'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
+const t=s=>new Date(s*1000).toLocaleTimeString();
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:H,body:JSON.stringify(b)});alert(JSON.stringify(await r.json()).slice(0,400));load()}
+async function load(){const r=await fetch('/api/state',{headers:H});if(r.status==401){sessionStorage.removeItem('tok');return}
+ const s=await r.json();const st=document.getElementById('st');
+ st.textContent=s.isolated?'BACKEND ISOLATED':(s.isolating?'ISOLATING…':'Backend connected');st.className='pill '+(s.isolated||s.isolating?'bad':'ok');
+ document.getElementById('inc').innerHTML='<tr><th>ID</th><th>Opened</th><th>Status</th><th>Alerts</th><th>Isolated in</th><th></th></tr>'+
+  s.incidents.slice().reverse().map(i=>`<tr><td>${i.id}</td><td>${t(i.opened)}</td><td>${i.status}</td><td>${i.alerts.length}: ${esc(i.alerts.slice(-3).map(a=>a.kind+' '+a.src).join(', '))}</td><td>${i.isolation?i.isolation.ms+' ms':''}</td><td>${i.status=='open'?`<button onclick="post('/api/incidents/${i.id}/resolve',{note:'cleaned'})">Resolve</button>`:''}</td></tr>`).join('');
+ document.getElementById('ev').innerHTML=s.events.slice().reverse().map(e=>{const {ts,msg,...k}=e;return `<tr><td>${t(ts)}</td><td><b>${esc(msg)}</b><br>${esc(JSON.stringify(k))}</td></tr>`}).join('')}
+load();setInterval(load,1500);
+</script></body></html>

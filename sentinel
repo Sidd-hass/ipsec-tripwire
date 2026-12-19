@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Sentinel UAT admin CLI (runs on the laptop, uses the SSH key aliases uat-frontend / uat-middleware / uat-proxy / uat-pc)
+#
+#   ./sentinel status                    everything at a glance: kill switch, incidents, all 4 servers, the site  (read-only)
+#   ./sentinel incidents                 list incidents with their alerts                                         (read-only)
+#   ./sentinel resolve <id> [note]       mark an incident as cleaned up (first 4 letters of the id are enough)
+#   ./sentinel check                     full read-only report of every server, saved to build/uat/   (check_all.sh)
+#   ./sentinel investigate <id> <ip>     read-only forensics of one incident, saved to build/uat/      (investigate_incident.sh)
+#   ./sentinel restore                   reconnect t2 + t3 after a Detach (asks the T2/T3 keys)        (restore_all.sh)
+#   ./sentinel ban-alerts                ban every outside IP seen in the controller's alerts, on all 4 servers (fail2ban recidive, 1 week)
+#   ./sentinel ssh <frontend|middleware|proxy|pc>
+#
+# Cutting (Detach) is done from Telegram (button or /detach); it is deliberately not in this CLI.
+set -uo pipefail
+cd "$(dirname "$0")"
+SERVERS=(frontend middleware proxy pc)
+declare -A WANT_SVC=(
+  [frontend]="nginx strongswan sentinel-xfrm fail2ban netfilter-persistent suricata sentinel-ids"
+  [middleware]="nginx strongswan sentinel-xfrm fail2ban netfilter-persistent suricata sentinel-ids sentinel-isolation"
+  [proxy]="nginx strongswan sentinel-xfrm fail2ban netfilter-persistent suricata sentinel-ids sentinel-isolation sentinel-controller sentinel-telegram"
+  [pc]="nginx strongswan sentinel-xfrm fail2ban suricata sentinel-ids sentinel-isolation")
+declare -A WANT_TUN=([frontend]="t1" [middleware]="t1 t2" [proxy]="t2 t3" [pc]="t3")
+G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; [ -t 1 ] || { G= R= Y= B= N=; }
+
+sshq() { ssh -o BatchMode=yes -o ConnectTimeout=8 "uat-$1" "${@:2}"; }
+
+need_key() {
+  sshq proxy true 2>/dev/null && return
+  echo "Cannot log in with the key. Install it once:"
+  echo "  for h in uat-frontend uat-middleware uat-proxy uat-pc; do ssh-copy-id -i ~/.ssh/uat_ed25519.pub -o PubkeyAuthentication=no \$h; done"
+  exit 1
+}
+
+api() {  # api GET|POST path [json] : talks to the controller on the proxy; the admin token never leaves the proxy
+  local m=$1 p=$2 body=${3:-'{}'}
+  sshq proxy "source /etc/sentinel/admin.env; curl -s -m 25 -X $m -H \"Authorization: Bearer \$SENTINEL_ADMIN_TOKEN\" -H 'Content-Type: application/json' $( [ "$m" = POST ] && printf -- "-d %q" "$body" ) http://127.0.0.1:9000$p"
+}
+
+probe='
+for s in $SVC; do printf "svc %s %s %s\n" "$s" "$(systemctl is-active $s 2>/dev/null)" "$(systemctl is-enabled $s 2>/dev/null)"; done
+for t in $TUN; do printf "tun %s %s %s\n" "$t" "$(swanctl --list-sas --ike $t 2>/dev/null | grep -c ESTABLISHED)" "$(swanctl --list-sas --ike $t 2>/dev/null | grep -c INSTALLED)"; done
+printf "failed %s\n" "$(systemctl --failed --no-legend --plain | awk "{print \$1}" | tr "\n" " ")"
+printf "nginx %s\n" "$(nginx -t 2>&1 | grep -q successful && echo ok || echo BROKEN)"
+printf "ram %s\n" "$(free -m | awk "/Mem/{print \$7\"/\"\$2}")"
+printf "disk %s\n" "$(df -h / | awk "NR==2{print \$5}")"
+printf "load %s\n" "$(cut -d" " -f1 /proc/loadavg)"
+printf "f2b %s\n" "$(fail2ban-client banned 2>/dev/null | grep -o "[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}" | wc -l)"
+if [ -f /etc/iptables/rules.v4 ]; then diff <(iptables-save | grep -vE "^#|^:") <(grep -vE "^#|^:" /etc/iptables/rules.v4) >/dev/null && echo "fw saved" || echo "fw UNSAVED"; else echo "fw ufw"; fi
+printf "timers %s\n" "$(systemctl list-timers --all --no-legend | grep -ci rollback)"
+'
+
+server_line() {  # server_line <name> <probe output>
+  local n=$1 out=$2 bad="" s st en t e i
+  [ -z "$out" ] && { printf "  %-11s ${R}UNREACHABLE${N} (ssh failed)\n" "$n"; return 1; }
+  local svc_ok=0 svc_all=0 tun_txt=""
+  while read -r k a b c; do
+    case $k in
+      svc) svc_all=$((svc_all+1)); if [ "$b" = active ] && [ "$c" = enabled ]; then svc_ok=$((svc_ok+1)); else bad+=" $a($b/$c)"; fi ;;
+      tun) if [ "$b" -ge 1 ]; then tun_txt+="$a "; else tun_txt+="${R}$a-DOWN${N} "; bad+=" $a-down"; fi ;;
+      failed) [ -n "$a" ] && bad+=" failed:$a${b:+,$b}" ;;
+      nginx) [ "$a" = ok ] || bad+=" nginx-config-broken" ;;
+      fw) [ "$a" = UNSAVED ] && bad+=" firewall-unsaved"; fw=$a ;;
+      timers) [ "$a" != 0 ] && bad+=" rollback-timer-pending" ;;
+      ram) ram=$a ;; disk) disk=$a ;; load) load=$a ;; f2b) f2b=$a ;;
+    esac
+  done <<<"$out"
+  local state="${G}OK${N}  "; [ -n "$bad" ] && state="${R}PROBLEM${N}"
+  printf "  %-11s %b  tunnels: %-12b services %s/%s  RAM free %s MB  disk %s  load %s  banned %s\n" \
+    "$n" "$state" "$tun_txt" "$svc_ok" "$svc_all" "$ram" "$disk" "$load" "$f2b"
+  [ -n "$bad" ] && printf "              ${R}->%s${N}\n" "$bad"
+  [ -z "$bad" ]
+}
+
+status() {
+  need_key
+  echo "${B}SENTINEL UAT${N}  $(date -u '+%F %H:%M UTC')"
+  local st; st=$(api GET /api/state)
+  python3 - "$st" <<'PY'
+import sys, json, time
+try: s = json.loads(sys.argv[1])
+except Exception: print("  controller: NOT ANSWERING"); sys.exit()
+iso = s.get("isolated")
+print("Kill switch : " + ("\033[31mCUT (dev2 chain detached)\033[0m - run ./sentinel restore when cleaned up" if iso else "connected (not cut)") + f"   | mode {s.get('mode')}")
+op = [i for i in s["incidents"] if i["status"] == "open"]
+print("Incidents   : " + (f"\033[33m{len(op)} open\033[0m" if op else "none open"))
+for i in op:
+    kinds = sorted({a.get("kind","?") for a in i.get("alerts", [])}); srcs = sorted({a.get("src","?") for a in i.get("alerts", [])})
+    print(f"   {i['id'][:4]}  opened {time.strftime('%m-%d %H:%M', time.gmtime(i['opened']))} UTC  {len(i.get('alerts',[]))} alerts  {', '.join(kinds)[:70]}  from {', '.join(srcs)[:40]}")
+PY
+  echo "Servers"
+  local n allok=1 tmp; tmp=$(mktemp -d)
+  for n in "${SERVERS[@]}"; do
+    ( sshq "$n" "SVC='${WANT_SVC[$n]}' TUN='${WANT_TUN[$n]}' bash -s" <<<"$probe" >"$tmp/$n" 2>/dev/null ) &
+  done; wait
+  for n in "${SERVERS[@]}"; do server_line "$n" "$(cat "$tmp/$n")" || allok=0; done
+  rm -rf "$tmp"
+  echo "Site"
+  local c o
+  read -r c o < <(curl -s -m 10 -D - -o /dev/null http://203.0.113.10/api/method/ping | awk 'NR==1{c=$2} tolower($1)=="access-control-allow-origin:"{gsub(/\r/,"");o=$2} END{print c, o}')
+  printf "  %-30s %s %s\n" "website (from the internet)" "${c:-FAIL}" "${o#https://}"
+  sshq frontend 'curl -s -m 10 -o /dev/null -w "%{http_code}\n" http://172.31.1.2:443/api/method/ping; curl -s -m 10 -o /dev/null -w "%{http_code}\n" -H "Host: chain.middleware.internal" http://172.31.1.2:443/api/method/ping' 2>/dev/null \
+    | { read -r d1; read -r d2; printf "  %-30s %s\n" "dev1 (middleware direct, t1)" "${d1:-FAIL}"; printf "  %-30s %s\n" "dev2 (chain to the PC)" "${d2:-FAIL}"; }
+  [ "$(curl -s -m 4 -o /dev/null -w '%{http_code}' http://203.0.113.20/ 2>/dev/null)" = 000 ] \
+    && printf "  %-30s %s\n" "middleware public port 80" "closed" || printf "  %-30s ${Y}%s${N}\n" "middleware public port 80" "still OPEN (Stage D)"
+  echo "Last events"
+  python3 - "$st" <<'PY'
+import sys, json, time
+try: s = json.loads(sys.argv[1])
+except Exception: sys.exit()
+for e in s.get("events", [])[-5:]:
+    x = e.get("kind") or e.get("reason") or e.get("note") or e.get("incident") or ""
+    print(f"  {time.strftime('%m-%d %H:%M:%S', time.gmtime(e['ts']))}  {e['msg']}  {x}")
+PY
+  [ $allok = 1 ] && echo "${G}All servers OK.${N}" || echo "${R}Something needs attention (see -> lines).${N}"
+}
+
+incidents() {
+  need_key
+  api GET /api/state | python3 -c '
+import sys, json, time
+for i in json.load(sys.stdin)["incidents"]:
+    print(f"{i[\"id\"]}  {i[\"status\"].upper():8}  {time.strftime(\"%F %H:%M\", time.gmtime(i[\"opened\"]))} UTC  {len(i.get(\"alerts\",[]))} alerts  {i.get(\"note\",\"\")[:60]}")
+    for a in i.get("alerts", [])[-5:]:
+        print(f"      {a.get(\"sensor\")}  {a.get(\"severity\")}  {a.get(\"kind\")}  from {a.get(\"src\")}  {str(a.get(\"detail\",\"\"))[:70]}")'
+}
+
+resolve() {
+  need_key
+  [[ "${1:-}" =~ ^[0-9a-f]{2,8}$ ]] || { echo "usage: ./sentinel resolve <incident-id> [note]"; exit 1; }
+  local id; id=$(api GET /api/state | python3 -c "import sys,json;print(next((i['id'] for i in json.load(sys.stdin)['incidents'] if i['id'].startswith('$1') and i['status']=='open'),''))")
+  [ -n "$id" ] || { echo "No open incident starting with $1."; exit 1; }
+  local note=${*:2}; note=${note:-cleaned up}
+  api POST "/api/incidents/$id/resolve" "$(python3 -c 'import json,sys;print(json.dumps({"note":sys.argv[1]}))' "$note")" \
+    | python3 -c 'import sys,json;d=json.load(sys.stdin);print("Incident "+d["id"]+" resolved." if d.get("status")=="resolved" else "Not done: "+str(d.get("error",d)))'
+}
+
+alert_ips() {  # outside source IPs of all alerts the controller remembers (our servers and tunnels excluded)
+  api GET /api/state | python3 -c '
+import sys, json, ipaddress
+ours = {"203.0.113.10", "203.0.113.20", "198.51.100.30", "198.51.100.40"}
+ips = set()
+for i in json.load(sys.stdin)["incidents"]:
+    for a in i.get("alerts", []):
+        ips.add(str(a.get("src", "")))
+    ips.update(i.get("attackers", {}).keys())
+out = []
+for ip in sorted(ips):
+    try: a = ipaddress.ip_address(ip)
+    except ValueError: continue
+    if a.is_private or a.is_loopback or ip in ours: continue
+    out.append(ip)
+print(" ".join(out))'
+}
+
+ban_alerts() {
+  need_key
+  local ips; ips=$(alert_ips)
+  [ -n "$ips" ] || { echo "No outside IPs in the alerts."; return; }
+  echo "Banning on all servers (recidive jail: all ports, 1 week): $ips"
+  for n in "${SERVERS[@]}"; do
+    printf "  %-11s " "$n"
+    sshq "$n" "for ip in $ips; do fail2ban-client set recidive banip \$ip >/dev/null 2>&1 && printf '.' || printf 'x'; done; echo; fail2ban-client status recidive | grep 'Currently banned'" 2>/dev/null | tr '\n' ' '; echo
+  done
+}
+
+case "${1:-status}" in
+  status) status ;;
+  incidents) incidents ;;
+  resolve) shift; resolve "$@" ;;
+  check) exec bash deploy/uat/check_all.sh ;;
+  investigate) shift; exec bash deploy/uat/investigate_incident.sh "$@" ;;
+  restore) exec bash deploy/uat/restore_all.sh ;;
+  ban-alerts) ban_alerts ;;
+  ssh) [ -n "${2:-}" ] && exec ssh "uat-$2" || echo "usage: ./sentinel ssh <frontend|middleware|proxy|pc>" ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

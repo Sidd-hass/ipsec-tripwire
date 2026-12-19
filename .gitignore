@@ -1,0 +1,12 @@
+# Secrets, Telegram token, generated bundles and restore scripts (they contain server IPs): never commit
+build/
+*.env
+secrets.json
+# Python / editor noise
+__pycache__/
+*.pyc
+.vscode/
+# Large images
+*.img
+*.iso
+*.qcow2
