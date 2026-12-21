@@ -35,7 +35,7 @@ grep -rnE "frappe\.cloud|203\.0\.113\.20|API_URL|BASE_URL|BACKEND|NEXT_PUBLIC_|V
 echo "[built browser files that call Frappe or the middleware directly] (count per file)"
 for d in /var/www /srv /opt /home /root; do
   grep -rlE "frappe\.cloud|203\.0\.113\.20" "$d" --include="*.js" --include="*.html" 2>/dev/null | grep -vE "node_modules|/\.cache/" | head -10 | while read f; do
-    echo "  $f  example.com x$(grep -o "frappe\.cloud" "$f" | wc -l)  middleware-ip x$(grep -o "203\.0\.113\.20" "$f" | wc -l)"
+    echo "  $f  frappe.cloud x$(grep -o "frappe\.cloud" "$f" | wc -l)  middleware-ip x$(grep -o "203\.0\.113\.20" "$f" | wc -l)"
     grep -oE "https?://[a-z0-9.-]*(frappe\.cloud|203\.0\.113\.20)[a-z0-9/:._-]*" "$f" | sort | uniq -c | head -5 | sed "s/^/      /"
   done
 done

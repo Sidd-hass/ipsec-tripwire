@@ -45,7 +45,7 @@ printf "ram %s\n" "$(free -m | awk "/Mem/{print \$7\"/\"\$2}")"
 printf "disk %s\n" "$(df -h / | awk "NR==2{print \$5}")"
 printf "load %s\n" "$(cut -d" " -f1 /proc/loadavg)"
 printf "f2b %s\n" "$(fail2ban-client banned 2>/dev/null | grep -o "[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}" | wc -l)"
-if [ -f /etc/iptables/rules.v4 ]; then diff <(iptables-save | grep -vE "^#|^:") <(grep -vE "^#|^:" /etc/iptables/rules.v4) >/dev/null && echo "fw saved" || echo "fw UNSAVED"; else echo "fw ufw"; fi
+if [ -f /etc/iptables/rules.v4 ]; then diff <(iptables-save | grep -vE "^#|^:|match-set tempban") <(grep -vE "^#|^:|match-set tempban" /etc/iptables/rules.v4) >/dev/null && echo "fw saved" || echo "fw UNSAVED"; else echo "fw ufw"; fi
 printf "timers %s\n" "$(systemctl list-timers --all --no-legend | grep -ci rollback)"
 '
 
@@ -59,6 +59,8 @@ server_line() {  # server_line <name> <probe output>
       tun) if [ "$b" -ge 1 ]; then tun_txt+="$a "; else tun_txt+="${R}$a-DOWN${N} "; bad+=" $a-down"; fi ;;
       failed) [ -n "$a" ] && bad+=" failed:$a${b:+,$b}" ;;
       nginx) [ "$a" = ok ] || bad+=" nginx-config-broken" ;;
+      # fw: the frontend's hand-made "tempban" rule is live-only on purpose (its ipset is not recreated at boot,
+      # so it must never go into rules.v4); the remote check leaves it out of the comparison.
       fw) [ "$a" = UNSAVED ] && bad+=" firewall-unsaved"; fw=$a ;;
       timers) [ "$a" != 0 ] && bad+=" rollback-timer-pending" ;;
       ram) ram=$a ;; disk) disk=$a ;; load) load=$a ;; f2b) f2b=$a ;;

@@ -18,7 +18,7 @@ users ─► FRONTEND 203.0.113.10 ─(public port 80, unchanged)─► MIDDLEWA
 
 | Server | Hostname | OS | Public card | Tunnel cards and addresses |
 |---|---|---|---|---|
-| Middleware (gateway) | `gateway-host` | Ubuntu 22.04 | `enp6s18` | `ipsec-t2` 172.31.2.1 |
+| Middleware (gateway) | `middleware-host` | Ubuntu 22.04 | `enp6s18` | `ipsec-t2` 172.31.2.1 |
 | Proxy | `proxy-host` | Ubuntu 24.04 | `eth0` | `ipsec-t2` 172.31.2.2, `ipsec-t3` 172.31.3.1 |
 | PC (main backend) | `backend-host` | Ubuntu 22.04 | `ens3` | `ipsec-t3` 172.31.3.2 |
 
@@ -609,3 +609,142 @@ HTTP/3. Before, it ran Ubuntu's 1.18.0.
 - PC firewall review (ufw and hosting-panel owners) and the provider sysctl warnings.
 - SSH limited to admin IPs, then turn the SSH brute-force alerts back on.
 - A separate Telegram bot for UAT.
+
+## 15. Inside-the-server detection (host watch) and automatic cut for case 3 (built 2026-12-21, NOT installed yet)
+
+### What is new
+- **`src/sentinel/hostwatch.py`** runs inside the IDS agent on all 4 servers. It only reads; it changes nothing.
+  - **Logins:** an alert for every successful SSH login with a password or with a key that is not the admin key
+    (`~/.ssh/uat_ed25519`; only its fingerprint goes into the config). New users and password changes are reported too.
+  - **Files:** accounts, SSH keys, sudoers, cron, systemd units, ld.so.preload, PAM and the Sentinel code/config
+    raise an alert. nginx, fail2ban, iptables and Suricata configs send a Telegram notice only, so your own edits
+    don't open incidents. A program dropped in /tmp, /var/tmp or /dev/shm raises an alert.
+  - **Processes:**
+    - crypto miners: name, command line, or a program using 90% CPU for 5 minutes;
+    - reverse shells: a shell wired to a TCP connection;
+    - programs running from /tmp or from memory;
+    - programs started by nginx;
+    - hacker commands (`curl|sh`, `/dev/tcp`, `nc -e` …);
+    - scanning and tunnelling tools.
+  - **Network:**
+    - Learning: for the first 15 minutes after the first start, it records normal use in
+      /var/lib/sentinel/hostwatch-baseline.json.
+    - After that, each new program+destination is reported once.
+    - Also reported: mining or backdoor ports, a new listening port, and more than 200 MB uploaded to one address
+      in 10 minutes.
+  - **Heartbeat:** every 30 s. The controller tells Telegram when an agent is silent for 2 minutes, or Suricata or
+    fail2ban stopped. This is muted while the backend is cut off.
+- **Scan detector:**
+  - It now sees THIS server scanning others: 20 targets in 10 s → `outbound-scan`.
+  - On the proxy and the PC it also watches the public card (found from the default route): one source hitting
+    12 ports in 60 s → `core-scan`.
+  - The middleware now watches `ipsec-t1` too, so a scan from the frontend is seen there.
+- **Cut policy (`always_cut`, applies even in manual mode):**
+
+| Case | Example | Action |
+|---|---|---|
+| 1 outside | internet attacks the frontend | ban + alert with Detach button |
+| 2 inside frontend | miner, malware, reverse shell, frontend scanning the middleware | alert with Detach button; `/detach` in the group |
+| 3 moving deeper | proxy sees a scan from a tunnel (middleware→proxy), PC sees one from the proxy, or the middleware / proxy / PC itself scans | **automatic cut** (t2 + t3 configs deleted, as with Detach) |
+
+  Inside alerts always arrive as their own Telegram message with the Detach button. They are never folded into an
+  older open incident.
+- **Middleware nginx** `sentinel-alerts.conf`: adds `POST /api/heartbeat` and `POST /api/health` (the frontend's
+  heartbeat and notices).
+
+### Install (one server at a time: frontend, middleware, pc, proxy last)
+On the laptop: `python3 deploy/uat/make_uat.py`. Then for each server, NODE = frontend | middleware | pc | proxy:
+```bash
+scp -r build/uat/NODE/opt/sentinel/sentinel NODE:/root/sentinel-new
+scp build/uat/NODE/sentinel.json NODE:/root/sentinel-new.json
+ssh NODE 'set -e
+  tar czf /root/sentinel-before-hostwatch.tgz /opt/sentinel /etc/sentinel/sentinel.json
+  rm -rf /opt/sentinel/sentinel.old && mv /opt/sentinel/sentinel /opt/sentinel/sentinel.old
+  mv /root/sentinel-new /opt/sentinel/sentinel
+  install -m 600 /root/sentinel-new.json /etc/sentinel/sentinel.json && rm /root/sentinel-new.json
+  systemctl restart sentinel-ids && sleep 3 && systemctl is-active sentinel-ids
+  journalctl -u sentinel-ids -n 20 --no-pager | grep -E "host watch|learning|baseline|exec events|public card|ERROR"'
+```
+Also do these on two servers:
+- **middleware:** copy `deploy/uat/nginx/middleware-sentinel-alerts.conf` to /etc/nginx/conf.d/sentinel-alerts.conf,
+  then run `nginx -t && systemctl reload nginx`.
+- **proxy:** the controller and the Telegram relay run as user `sentinel`, so the config must be readable by that
+  group. Run `chgrp sentinel /etc/sentinel/sentinel.json && chmod 640 /etc/sentinel/sentinel.json`, then
+  `systemctl restart sentinel-controller sentinel-telegram`. With `600` both crash with "Permission denied"
+  (this happened on 2026-12-21). The admin token is in `/etc/sentinel/admin.env`.
+
+Rollback on any server:
+```bash
+tar xzf /root/sentinel-before-hostwatch.tgz -C / && rm -rf /opt/sentinel/sentinel.old && systemctl restart sentinel-ids
+```
+
+### Status
+Installed on all 4 servers on 2026-12-21, about 10:51 UTC, in the order proxy, middleware, PC, frontend:
+- dry run clean on every server;
+- the proxy needed `640 root:sentinel` on its config (see above);
+- heartbeats from all 4 confirmed.
+- The frontend has no /var/log/auth.log, so its login watch reads the systemd journal.
+
+### Which address triggers what
+| Target / source | Whose | Seen by | Result |
+|---|---|---|---|
+| `172.31.1.2` | middleware, t1 | frontend (`outbound-scan`) + middleware (`port-scan` from 172.31.1.1) | case 2: alert + Detach button |
+| `172.31.2.2` | proxy, t2 | proxy (`port-scan` from 172.31.2.1) | case 3: automatic cut |
+| `172.31.3.2` | PC, t3 | PC (`port-scan` from 172.31.3.1) | case 3: automatic cut |
+| any, from middleware/proxy/PC | – | that server (`outbound-scan`) | case 3: automatic cut |
+
+The cut always deletes t2 and t3 only. **t1 stays up**, so Frappe Cloud keeps serving the POS through
+middleware → t1 → frontend.
+
+### Test after install (harmless)
+- **Frontend, case 2:** `cp /bin/sleep /tmp/xmrig && /tmp/xmrig 20; rm /tmp/xmrig` → Telegram "INSIDE the
+  Frontend … crypto-miner" with the Detach button. Press Keep connected.
+- **Heartbeat:** `systemctl stop suricata` on one server for 3 minutes → "Blind spot"; start it → "working again".
+- **Frontend, case 2:** the frontend scans the middleware. Run
+  `for p in $(seq 1 30); do (timeout 2 bash -c "</dev/tcp/172.31.1.2/$p" 2>/dev/null &); done; sleep 3`.
+  Expect two alerts with buttons and no cut.
+- **Frontend, reverse shell:**
+  `python3 -c "import socket,subprocess;s=socket.create_connection(('127.0.0.1',22));subprocess.run(['sh','-c','sleep 15'],stdin=s,stdout=s)"`
+- **Middleware, case 3:** the same loop against `172.31.2.2` gives an automatic cut of t2 and t3. dev2 stays down
+  until `./sentinel restore`; dev1 and the POS keep working.
+- **Don't scan the proxy or PC public IP from the admin laptop.** fail2ban on the PC may ban the admin address.
+  Use another machine.
+- Each finding is reported once per program/file. To repeat a test, use a new name (e.g. `/tmp/xmrig2`).
+
+## 16. Keep-and-resend for alerts, frontend state folder, tempban (2026-12-21)
+### Keep and resend (`src/sentinel/alerts.py`)
+- **Problem:** during a cut (t2/t3 deleted), the frontend, middleware and PC cannot reach the controller, and their
+  alerts were lost. 619 failed deliveries on the middleware during the case 3 test.
+- **Now:** an alert or notice that can't be delivered within about 10 s is saved on that server in
+  `/var/lib/sentinel/alert-spool.jsonl` (mode 600, at most 5000 entries, oldest dropped first).
+  - After one failure, new alerts go straight to the file for 20 s instead of waiting 10 s each.
+  - Every 10 s the agent tries to send the file, oldest first. Each message carries `late_s` (how late it is),
+    and the file is deleted once everything is sent.
+- **A late alert (more than 60 s) never triggers an automatic cut** (`controller.auto_cut`). Otherwise the first
+  thing after a restore would be a new cut for something that happened during the old one. Telegram adds
+  "⏳ Delivered late: this happened at …", with the Detach button.
+- Activity breadcrumbs and heartbeats are not kept.
+- Tested on the laptop: 4 messages kept while down, delivered in order once up, file cleared, live alert still cuts,
+  the same alert 15 min late does not.
+
+### Frontend state folder (`src/sentinel/hostwatch.py`)
+- The frontend has no `/var/lib/sentinel`: it runs no kill-switch agent, which is what normally creates it.
+- So host watch kept its baselines only in memory. After a restart it would learn again for 15 minutes and miss
+  file changes made while it was stopped.
+- Host watch now creates the folder itself.
+
+### tempban rule on the frontend
+- `-A INPUT -m set --match-set tempban src -j DROP` was added by hand by the admin, and stays.
+- It is deliberately **not** saved in /etc/iptables/rules.v4: the ipset `tempban` is not recreated at boot, so
+  `iptables-restore` would fail on that line and load no firewall at all.
+- `./sentinel status` leaves this rule out of its "firewall saved?" comparison.
+
+### Admin addresses
+- The admin laptop has three public addresses (multi-WAN): 192.0.2.11, 192.0.2.12 and 192.0.2.13.
+- They are in `never_ban` and in host watch `admin_ips` (`ADMIN_IPS` in make_uat.py).
+- On 2026-12-21 two of them had been auto-banned on all 4 servers:
+  - 192.0.2.13 after a manual `/@fs` test;
+  - 192.0.2.11 after rapid SSH retries flagged as an SSH scan.
+- Symptom: random "Connection refused", depending on which line the laptop used.
+- `restore_all.sh` accepts `SSH_PASSWORDS=1` for when the key is not available. Its last step now really checks
+  dev2 through the chain; the old check only reached dev1.

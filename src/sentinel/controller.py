@@ -20,7 +20,11 @@ pool = ThreadPoolExecutor(max_workers=16)
 PULL_ACKS = {}  # pull agent -> its acknowledgement of the current cut order
 DB = {"isolated": False, "isolating": False, "incidents": [], "events": [], "last_alert": 0, "mode": None}
 MODES = ("tiered", "auto", "manual", "hybrid")
-INSIDE_KINDS = {"malware", "outbound-connection", "file-change", "process-anomaly", "data-exfil"}
+INSIDE_KINDS = {"malware", "outbound-connection", "file-change", "process-anomaly", "data-exfil",
+                # host watch (someone is already inside a server) and outbound scans (looking for the next server)
+                "intrusion-login", "account-change", "crypto-miner", "reverse-shell", "hack-tool", "new-listener",
+                "lateral-movement", "outbound-scan"}
+HB = {}  # node -> last heartbeat from its IDS agent
 LEVEL_TEXT = {1: "blocked at the edge", 2: "got past the edge", 3: "inside the core"}
 
 
@@ -41,7 +45,23 @@ def level(a):
     return 1
 
 
+def always_cut(a):
+    """Policy rules applied in EVERY mode (manual too): the attack is moving deeper along the chain, e.g. from the
+    middleware towards the proxy, or from the proxy towards the PC. Then waiting for a button press is too slow.
+    rule: {"sensors": [...], "kinds": [...], "from": [src prefixes] (optional)}"""
+    src, sensor, kind = str(a.get("src", "")), a.get("sensor"), a.get("kind")
+    for r in config()["policy"].get("always_cut", []):
+        if sensor in r.get("sensors", []) and kind in r.get("kinds", []) and \
+                (not r.get("from") or any(src.startswith(n) for n in r["from"])):
+            return True
+    return False
+
+
 def auto_cut(a):
+    if (a.get("late_s") or 0) > 60:
+        return False  # happened a while ago (kept on the server while the controller was unreachable): a human decides
+    if always_cut(a):
+        return True
     m = mode()
     if m == "auto":
         return True
@@ -295,11 +315,13 @@ def on_alert(a):
             notify("incident_opened" if len(inc["alerts"]) == 1 else "new_attacker", incident=inc["id"],
                    src=a.get("src"), entry=a.get("sensor"), detection=a.get("kind"), severity=a.get("severity"),
                    detail=a.get("detail"), trail=p["trail"][-10:], backend_isolated=DB["isolated"],
-                   auto_cut=cut, mode=mode(), level=lvl, banned=banned)
+                   auto_cut=cut, mode=mode(), level=lvl, banned=banned, late_s=a.get("late_s"),
+                   happened=a.get("ts"))
         else:
             notify("detection", incident=inc["id"], src=a.get("src"), sensor=a.get("sensor"),
                    detection=a.get("kind"), detail=a.get("detail"), backend_isolated=DB["isolated"],
-                   auto_cut=cut, mode=mode(), level=lvl, banned=banned)
+                   auto_cut=cut, mode=mode(), level=lvl, banned=banned, late_s=a.get("late_s"),
+                   happened=a.get("ts"))
         event("ALERT", sensor=a.get("sensor"), kind=a.get("kind"), sev=a.get("severity"), src=a.get("src"), level=lvl)
         save()
     if not cut:
@@ -332,6 +354,36 @@ def watchdog():
             event("DRIFT DETECTED - re-isolating", targets=drift)
             DB["isolated"] = False
             isolate("watchdog drift: " + ",".join(drift))
+
+
+def heartbeat_watch():
+    """Every IDS agent reports every 30 s. Silence (agent killed, server down, tunnel down) or a stopped sensor
+    (Suricata / fail2ban) is sent to Telegram once, and again when it comes back."""
+    started, bad = time.time(), {}
+    while True:
+        time.sleep(10)
+        pol, now = config()["policy"], time.time()
+        limit = pol.get("silent_after_seconds", 120)
+        for n in pol.get("heartbeat_nodes", []):
+            h = HB.get(n)
+            last = h["recv"] if h else started
+            # while the backend is cut off, only the proxy can still reach the controller: silence is expected
+            problems = {"agent": now - last > limit and not (DB["isolated"] and n != "proxy")}
+            if h and not problems["agent"]:
+                problems.update(suricata=h.get("suricata") is False, fail2ban=h.get("fail2ban") is False)
+            for what, down in problems.items():
+                if down and not bad.get((n, what)):
+                    bad[(n, what)] = now
+                    with lock:
+                        event("SENSOR DOWN", node=n, sensor=what)
+                        save()
+                    notify("sensor_down", node=n, sensor=what, silent_for_s=int(now - last))
+                elif not down and bad.get((n, what)):
+                    since = bad.pop((n, what))
+                    with lock:
+                        event("SENSOR BACK", node=n, sensor=what)
+                        save()
+                    notify("sensor_back", node=n, sensor=what, down_for_s=int(now - since))
 
 
 def release(force=False):
@@ -383,7 +435,8 @@ class H(JSONHandler):
             with lock:
                 return self.send_json(200, {"isolated": DB["isolated"], "isolating": DB["isolating"], "mode": mode(),
                                             "incidents": DB["incidents"][-20:], "events": DB["events"][-60:],
-                                            "bans": DB.get("bans", {})})
+                                            "bans": DB.get("bans", {}),
+                                            "heartbeats": {n: int(time.time() - h["recv"]) for n, h in HB.items()}})
 
     def do_POST(self):
         p = urlsplit(self.path).path
@@ -414,6 +467,12 @@ class H(JSONHandler):
                         b["on"].append(node)
                         save()
             return self.send_json(200, {"bans": active_bans()})
+        if p == "/api/heartbeat":  # an IDS agent saying "I'm alive" (+ whether Suricata / fail2ban run)
+            h = self.signed_json()
+            if h is None:
+                return
+            HB[str(h.get("node", "?"))] = {**h, "recv": time.time()}
+            return self.send_json(200, {"ok": True})
         if p == "/api/health":  # infrastructure problems (not attacks), e.g. the IPsec tunnel dropped
             h = self.signed_json()
             if h is None:
@@ -485,6 +544,7 @@ class H(JSONHandler):
 def main():
     load()
     threading.Thread(target=watchdog, daemon=True).start()
+    threading.Thread(target=heartbeat_watch, daemon=True).start()
     threading.Thread(target=_notifier, daemon=True).start()
     c = C()
     L.info("controller on %s:%s  isolated=%s mode=%s", c["bind"], c["port"], DB["isolated"], mode())

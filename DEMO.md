@@ -133,20 +133,51 @@ curl -s -m 5 http://172.31.2.2:443/ ; echo "exit=$?"
 ```
 **Shows:** a failure. The addresses only exist inside the tunnels.
 
-## 7. Intrusion detection → Telegram alert (no cut)
-**Middleware.** Simulate an attacker who got onto the middleware and scans the proxy through the tunnel:
+## 7. Someone is inside the frontend → Telegram alert, a human decides (case 2)
+Which tunnel address a test touches decides what happens:
+
+| Address | Whose | Seen by | Result |
+|---|---|---|---|
+| `172.31.1.2` | middleware (t1) | frontend + middleware | case 2: alert with buttons, **no cut** |
+| `172.31.2.2` | proxy (t2) | proxy | case 3: **automatic cut** |
+| `172.31.3.2` | PC (t3) | PC | case 3: **automatic cut** |
+
+**Frontend.** A fake crypto-miner. It is `sleep` under a miner's name, uses no CPU and stops after 20 s:
 ```bash
-for p in $(seq 20 45); do timeout 0.3 bash -c "echo > /dev/tcp/172.31.2.2/$p" 2>/dev/null; done; echo scan done
+cp /bin/sleep /tmp/xmrig && /tmp/xmrig 20; rm -f /tmp/xmrig
 ```
-**Telegram shows**, within a few seconds, an alert like **port-scan / high** from the middleware, with the
-buttons **🔴 Detach backend / 📜 Show trail / ✅ Keep connected**.
+**Telegram shows:** 🚨🚨 **INSIDE the Frontend: a crypto-miner is running**, often followed by **a program
+appeared in a temp folder**, each with **🔴 Detach backend / 📜 Show trail / ✅ Keep connected**.
 
-Press **📜 Show trail** to show the evidence, then **✅ Keep connected**. Point out that nothing was cut
-automatically: a human decides (manual mode).
+**Frontend.** The frontend scans the next server, the middleware (its t1 address):
+```bash
+for p in $(seq 1 30); do (timeout 2 bash -c "</dev/tcp/172.31.1.2/$p" 2>/dev/null &); done; sleep 3
+```
+**Telegram shows:**
+- **INSIDE the Frontend: the server itself is scanning other machines**;
+- the Middleware reports a port scan from `172.31.1.1`.
 
-## 8. The kill switch: cut dev2 from Telegram
-**Telegram:** send `/detach demo` (or press 🔴 Detach backend on an alert).
-**Telegram shows:** the cut confirmed, with times in milliseconds.
+Both come with the buttons. **Nothing is cut**: the frontend is the edge, so a human decides.
+
+Press **✅ Keep connected**. Point out that `/detach` in the group would cut at any time.
+
+Optional: a fake reverse shell. It connects to its own SSH port and sleeps 15 s:
+```bash
+python3 -c "import socket,subprocess;s=socket.create_connection(('127.0.0.1',22));subprocess.run(['sh','-c','sleep 15'],stdin=s,stdout=s)"
+```
+**Telegram shows:** **INSIDE the Frontend: a shell is connected to the network**.
+
+## 8. The attack moves deeper → automatic cut (case 3)
+**Middleware.** Simulate an attacker on the middleware scanning the proxy through t2:
+```bash
+for p in $(seq 1 30); do (timeout 2 bash -c "</dev/tcp/172.31.2.2/$p" 2>/dev/null &); done; sleep 3
+```
+**Telegram shows**, within seconds, without anyone pressing a button:
+- the alert with **⏱ Cutting off the main backend now…**;
+- **🔒 The main backend is now cut off**, with times in milliseconds.
+
+The same happens when the proxy scans the PC (`172.31.3.2`), or when the middleware, proxy or PC itself scans
+anything. (Without an attack, `/detach demo` in the group cuts the same way.)
 
 **Frontend:**
 ```bash
@@ -154,7 +185,7 @@ curl -s -o /dev/null -w "dev1 (default): %{http_code}\n" http://172.31.1.2:443/a
 curl -s -o /dev/null -w "dev2 (chain):   %{http_code}\n" -H "Host: chain.middleware.internal" http://172.31.1.2:443/api/method/ping
 ```
 **Shows:**
-- dev1 (default): `200`. The POS keeps working;
+- dev1 (default): `200`. t1 stays up, so Frappe Cloud keeps serving the POS through the middleware;
 - dev2 (chain): `502`. The protected backend is cut off.
 
 **Middleware and PC.** The tunnel configs are **gone**, not just disconnected:
@@ -195,14 +226,16 @@ bash deploy/uat/check_all.sh
 | dev2 only reachable through the protected chain | 4 |
 | No server knows more than its neighbour | 5 |
 | Firewalls, fail2ban, closed public ports | 6 |
-| Attack detected → Telegram alert, human decides | 7 |
-| One command cuts dev2 in milliseconds; the POS stays up | 8 |
+| Intruder inside the frontend → Telegram alert, human decides | 7 |
+| Attack moving deeper → dev2 cut automatically in milliseconds; the POS stays up | 8 |
 | Reconnecting needs the keys, not Telegram | 9 |
 
 ## If something goes wrong
 - **Step 3: no packets.** Reload the page during the 15 seconds, or raise `timeout` to 30.
-- **Step 7: no alert.** On the proxy, run `journalctl -u sentinel-ids -n 20`. Run the scan loop again with more
-  ports (`seq 20 80`).
+- **Step 7 or 8: no alert.** On the server that should see it, run
+  `journalctl -u sentinel-ids -n 30 | grep -E "ALERT|ERROR"`. Run the scan loop again with more ports (`seq 1 80`).
+- **Step 7 alerts arrive but one is missing.** Inside alerts are reported once per program. Run the test again with
+  a new name, e.g. `/tmp/xmrig2`.
 - **Step 9: t2 or t3 not up.** Run `restore_all.sh` again. It's safe to repeat.
 - **The POS breaks at any point.** On the frontend, run
   `cp /root/app-pos.conf.before-t1 /etc/nginx/conf.d/app-pos.conf && systemctl reload nginx`. This goes back to

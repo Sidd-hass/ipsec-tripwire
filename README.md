@@ -6,7 +6,6 @@
 > your own before deploying. Secrets (tunnel keys, Telegram token, admin token) are never in the repo:
 > `make_uat.py` generates them into `build/`, which is git-ignored.
 
-
 Sentinel protects the UAT chain with chained IPsec tunnels, an IDS on every server, Telegram alerts,
 and a kill switch that cuts the core off on demand.
 

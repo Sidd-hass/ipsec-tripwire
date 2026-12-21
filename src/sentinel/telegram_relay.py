@@ -18,7 +18,7 @@ BATCH, batch_lock = [], threading.Lock()
 SERVER = {"frontend": "Frontend (public website)", "gateway": "API gateway", "proxy": "Proxy server",
           "backend": "Main backend", "db": "Database (MariaDB)", "hypervisor": "VM host", "controller": "Controller",
           "middleware": "Middleware (gateway)", "pc": "PC (main backend)"}
-RES = {"main-backend": "the main backend", "app-cloud": "Frappe Cloud", "frontend": "the website pages", "gateway": "the gateway"}
+RES = {"main-backend": "the main backend", "frappe-cloud": "Frappe Cloud", "frontend": "the website pages", "gateway": "the gateway"}
 OUTCOME = {"reached": "✅ got through", "blocked": "🛑 blocked", "banned": "⛔ blocked (attacker is banned)",
            "blocked-by-killswitch": "🔒 blocked (backend is cut off)"}
 WHAT = {  # detection kind -> plain-English sentence
@@ -33,7 +33,26 @@ WHAT = {  # detection kind -> plain-English sentence
     "scanner-ua": "is using a known hacking tool",
     "dir-bruteforce": "is guessing hidden page addresses, one after another",
     "ssh-bruteforce": "is trying many passwords to log in to the server",
+    "core-scan": "found a core server's public address and is scanning it directly (it should not even know it)",
+    # inside a server (host watch)
+    "intrusion-login": "LOGGED IN to the server (password or a key that is not an admin key)",
+    "account-change": "a user account or password was added / changed",
+    "file-change": "a security-critical file was changed (accounts, SSH keys, cron, services, Sentinel itself)",
+    "malware": "a program appeared or runs from a temp folder or from memory (typical of malware)",
+    "crypto-miner": "a crypto-miner is running (steals CPU)",
+    "reverse-shell": "a shell is connected to the network: someone is remote-controlling the server",
+    "process-anomaly": "a hacker-style command or a program started by the web server",
+    "hack-tool": "a scanning / tunnelling hacking tool was started",
+    "new-listener": "a new open port appeared (possible backdoor)",
+    "outbound-connection": "a program that never talked to the internet before opened a connection out",
+    "lateral-movement": "a program connected to another of our servers in a way never seen before",
+    "outbound-scan": "the server itself is scanning other machines: someone inside is looking for the next server",
+    "data-exfil": "a large amount of data was uploaded out of the server (possible data theft)",
 }
+INSIDE = {"intrusion-login", "account-change", "file-change", "malware", "crypto-miner", "reverse-shell",
+          "process-anomaly", "hack-tool", "new-listener", "outbound-connection", "lateral-movement",
+          "outbound-scan", "data-exfil"}
+SENSOR = {"agent": "the Sentinel agent", "suricata": "Suricata (network IDS)", "fail2ban": "fail2ban"}
 STEP = {  # (server, step) -> what the kill switch did
     "app": {"gateway": "stopped sending requests to the main backend", "proxy": "refuses to forward anything to the main backend"},
     "ipsec": "closed the encrypted tunnel",
@@ -122,6 +141,8 @@ def post_event(m):
                                   "seen": {m.get("detection")}}
             return
         a = ALERT_MSG.get(inc)
+        if k == "detection" and m.get("detection") in INSIDE:
+            a = None  # inside a server: always its own message, never folded into an older alert
         if k == "detection" and a:
             if m.get("detection") in a["seen"]:
                 return  # same rule again: already in the message (and in the trail)
@@ -136,7 +157,7 @@ def post_event(m):
             a["buttons"] = [row for row in a["buttons"] if row]
             edit_buttons({"chat": {"id": CHAT}, "message_id": a["id"]}, a["buttons"])
     rows = buttons_for(m)
-    if k == "detection" and ALERT_MSG.get(inc):
+    if k == "detection" and ALERT_MSG.get(inc) and m.get("detection") not in INSIDE:
         rows = None  # never a second Detach button for the same incident
     send(render(m), buttons=rows)
 
@@ -146,9 +167,19 @@ def btn(label, action, arg=""):
     return {"text": label, "callback_data": f"{action}:{arg}:{int(time.time())}"[:64]}
 
 
+def is_ip(src):
+    """Inside-the-server alerts come from 'frontend itself' etc., not from an address: no trail to show for them."""
+    import ipaddress
+    try:
+        ipaddress.ip_address(str(src))
+        return True
+    except ValueError:
+        return False
+
+
 def detach_buttons(incident="", src=""):
     rows = [[btn("🔴 Detach backend", "d", incident)]]
-    second = [btn("📜 Show trail", "t", src)] if src else []
+    second = [btn("📜 Show trail", "t", src)] if is_ip(src) else []
     rows.append(second + [btn("✅ Keep connected", "k", incident)])
     return rows
 
@@ -158,7 +189,7 @@ def buttons_for(m):
     if m["kind"] in ("incident_opened", "new_attacker", "detection") and not m.get("backend_isolated") \
             and not m.get("auto_cut"):
         return detach_buttons(m.get("incident", ""), m.get("src", ""))
-    if m["kind"] in ("incident_opened", "new_attacker") and m.get("src"):
+    if m["kind"] in ("incident_opened", "new_attacker") and is_ip(m.get("src")):
         return [[btn("📜 Show trail", "t", m["src"])]]
     return None
 
@@ -178,8 +209,58 @@ def server(n):
     return SERVER.get(n, n)
 
 
+def render_inside(m):
+    k, srv = m["kind"], server(m.get("entry") or m.get("sensor") or "?")
+    lines = [f"🚨🚨 <b>INSIDE the {esc(srv)}</b> at {t(m['ts'])}", "",
+             f"<b>{esc(WHAT.get(m['detection'], m['detection']))}</b>", "",
+             f"<code>{esc(str(m.get('detail', ''))[:600])}</code>"]
+    if m.get("src") and not str(m["src"]).endswith("itself"):
+        lines.append(f"Address involved: <code>{esc(m['src'])}</code>")
+    lines += ["", "🚨 <b>Level 3: the server itself may be compromised.</b>"]
+    if m.get("backend_isolated"):
+        lines.append("🔒 The main backend is already cut off.")
+    elif m.get("auto_cut"):
+        lines.append("⏱ Cutting off the main backend now…")
+    else:
+        lines += ["⚠️ <b>The main backend is still connected.</b>",
+                  "Press <b>Detach backend</b> to cut it off now, or <b>Keep connected</b> if this was you."]
+    lines.append(f"<i>Incident {esc(str(m.get('incident'))[:4])}</i>")
+    return "\n".join(lines)
+
+
+def late_line(m):
+    """Alert kept on a server while the controller was unreachable (e.g. tunnels cut), delivered afterwards."""
+    if (m.get("late_s") or 0) <= 60:
+        return ""
+    when = t(m["happened"]) if m.get("happened") else "earlier"
+    return (f"\n⏳ <b>Delivered late</b>: this happened at {when}, while the server could not reach the controller "
+            f"(tunnels cut?). Not cut automatically: you decide.")
+
+
 def render(m):
+    return render_main(m) + (late_line(m) if m.get("kind") in ("incident_opened", "new_attacker", "detection") else "")
+
+
+def render_main(m):
     k = m["kind"]
+    if k in ("incident_opened", "new_attacker", "detection") and m.get("detection") in INSIDE:
+        return render_inside(m)
+    if k == "sensor_down":
+        what = SENSOR.get(m.get("sensor"), m.get("sensor"))
+        why = (f"has been silent for {m.get('silent_for_s', 0) // 60} min: stopped, crashed, or the server / tunnel is down"
+               if m.get("sensor") == "agent" else "is not running")
+        return (f"⚠️ <b>Blind spot on the {esc(server(m.get('node', '?')))}</b>: {esc(what)} {esc(why)}.\n"
+                "An intruder may have switched it off. Check the server.")
+    if k == "sensor_back":
+        d = m.get("down_for_s") or 0
+        return (f"✅ {esc(SENSOR.get(m.get('sensor'), m.get('sensor')))} on the {esc(server(m.get('node', '?')))} "
+                f"is working again (it was down for {d // 60} min {d % 60} s).")
+    if k == "ssh_login":
+        return (f"🔑 Login on the {esc(server(m.get('node', '?')))}: <b>{esc(m.get('user'))}</b> from "
+                f"<code>{esc(m.get('src'))}</code> ({esc(m.get('how'))}).")
+    if k == "config_changed":
+        return (f"📝 Config file {esc(m.get('change'))} on the {esc(server(m.get('node', '?')))}: "
+                f"<code>{esc(m.get('path'))}</code>\nIf this wasn't you or your team, treat it as an intrusion.")
     if k in ("incident_opened", "new_attacker"):
         reached, tried = touched(m.get("trail", []))
         head = "🚨 <b>Attack detected</b>" if k == "incident_opened" else "🚨 <b>A second attacker appeared</b>"

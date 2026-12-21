@@ -11,7 +11,7 @@ t2 and t3 there (deletes the proxy's own t2.conf / t3.conf), so the PC and middl
 Mode "manual": nothing is cut automatically; every alert carries a Detach button and /detach works any time.
 
 Secrets are generated once into build/uat/secrets.json (chmod 600) and reused on every run. Nothing is printed."""
-import json, os, secrets, shutil, stat, textwrap
+import subprocess, json, os, secrets, shutil, stat, textwrap
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "build", "uat")
@@ -20,13 +20,17 @@ CTRL_PORT, AGENT_PORT, RELAY_PORT = 9000, 9100, 9300
 SERVERS = {
     # name: public card (Suricata watches only this), tunnel cards (scan detector), controller address it uses
     "proxy": {"pub": "eth0", "tun": ["ipsec-t2", "ipsec-t3"], "ctrl": "127.0.0.1"},
-    "middleware": {"pub": "enp6s18", "tun": ["ipsec-t2"], "ctrl": "172.31.2.2"},
+    "middleware": {"pub": "enp6s18", "tun": ["ipsec-t1", "ipsec-t2"], "ctrl": "172.31.2.2"},
     "pc": {"pub": "ens3", "tun": ["ipsec-t3"], "ctrl": "172.31.3.1"},
     # frontend: user-space IPsec (Dirty Frag block kept), so the tunnel card is the TUN card ipsec0
     "frontend": {"pub": "ens3", "tun": ["ipsec0"], "ctrl": "172.31.1.2"},
 }
 # Ports really open to the internet per server (firewall + listener). Suricata alerts for any other port are probes
 # the firewall already dropped, so the IDS agent does not forward them. UDP 443 = the tunnels.
+ADMIN_PUBKEYS = ["~/.ssh/uat_ed25519.pub"]  # read on this laptop at build time; only the fingerprint goes out
+# the admin laptop's three public addresses (multi-WAN office line, 2026-12-21). Never auto-banned; a password login
+# from them is a notice, not an incident. Admin addresses only: never a server's address.
+ADMIN_IPS = ["192.0.2.11", "192.0.2.12", "192.0.2.13"]
 OPEN_PORTS = {"frontend": [22, 80, 443], "middleware": [22, 443], "proxy": [22, 443], "pc": [22, 443]}
 
 
@@ -55,7 +59,43 @@ def ids(node):
                                            "Unknown Traffic"],
             # SSH password guessing from the internet is constant noise until SSH is limited to admin IPs:
             # off for now (a path that never exists). Re-enable with "/var/log/auth.log".
-            "auth_log": "/nonexistent/ssh-alerts-disabled"}
+            "auth_log": "/nonexistent/ssh-alerts-disabled",
+            # case 2: THIS server scanning others (someone inside looking for the next server), on every card
+            "outbound_scan": {"window": 10, "threshold": 20},
+            # case 3: the proxy and the PC should be invisible on the internet; a scan of their public card
+            # (found at run time from the default route) is reported. The frontend/middleware get that noise all day.
+            **({"core_scan": {"iface": "auto", "window": 60, "threshold": 12}} if node in ("proxy", "pc") else {}),
+            "hostwatch": hostwatch(node)}
+
+
+def admin_keys():
+    """Fingerprints (public, not secret) of the admin SSH keys: logins with them are not intrusions."""
+    out = []
+    for f in ADMIN_PUBKEYS:
+        f = os.path.expanduser(f)
+        if os.path.exists(f):
+            r = subprocess.run(["ssh-keygen", "-lf", f], capture_output=True, text=True)
+            if r.returncode == 0:
+                out.append(r.stdout.split()[1])
+    return out
+
+
+def hostwatch(node):
+    """Inside-the-server checks (src/sentinel/hostwatch.py). Read-only on the server."""
+    return {"internal_nets": ["172.31."],
+            "login_log": "/var/log/auth.log",
+            "admin_keys": admin_keys(),
+            "admin_ips": ADMIN_IPS,       # password logins from these are a notice, not an incident
+            "notify_admin_logins": False,  # True: a Telegram notice for every admin-key login too
+            "learn_seconds": 900,          # first 15 min after the first start: learn normal outbound / listening use
+            "baseline_file": "/var/lib/sentinel/hostwatch-baseline.json",
+            "files_state": "/var/lib/sentinel/hostwatch-files.json",
+            "web_users": ["www-data", "nginx"],
+            "cpu_percent": 90, "cpu_minutes": 5,
+            "cpu_allow": ["Suricata-Main", "suricata", "apt", "apt-get", "dpkg", "unattended-upgr", "http", "https",
+                          "gzip", "xz", "update-initramf", "mandb", "snapd", "fail2ban-server", "suricata-update"],
+            "exfil_mb": 200, "exfil_window_seconds": 600,
+            "heartbeat_every": 30}
 
 
 def config(node, S):
@@ -84,7 +124,18 @@ def config(node, S):
                    "auto_ban": True, "ban_min_severity": "high", "ban_seconds": 7 * 86400,
                    "ban_nodes": ["frontend", "middleware", "proxy", "pc"], "ban_confirm_seconds": 8,
                    # admin / office IPs only. No server IPs here: no server may hold another server's public IP.
-                   "never_ban": []},
+                   "never_ban": ADMIN_IPS,
+                   # every agent reports every 30 s; silence or a stopped Suricata / fail2ban -> Telegram
+                   # case 3, cut automatically even in manual mode (the attack is moving deeper):
+                   #  * the proxy or the PC sees a scan / probe coming out of a tunnel (middleware -> proxy,
+                   #    proxy -> PC, or backwards)
+                   #  * the middleware, the proxy or the PC itself starts scanning other machines
+                   # The frontend (case 2) never triggers this: its alerts carry the Detach button, and /detach works.
+                   "always_cut": [
+                       {"sensors": ["proxy", "pc"], "from": ["172.31."],
+                        "kinds": ["port-scan", "stealth-scan", "recon-probe"]},
+                       {"sensors": ["middleware", "proxy", "pc"], "kinds": ["outbound-scan"]}],
+                   "heartbeat_nodes": ["frontend", "middleware", "proxy", "pc"], "silent_after_seconds": 120},
         "isolation": {"targets": {"proxy": f"http://127.0.0.1:{AGENT_PORT}"}, "required": ["proxy"],
                       "pull_targets": ["middleware", "pc"], "pull_wait_seconds": 3,
                       "deadline_seconds": 5, "watchdog_seconds": 5},

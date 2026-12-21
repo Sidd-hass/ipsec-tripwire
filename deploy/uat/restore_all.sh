@@ -26,8 +26,12 @@ ask() {  # ask a key without echo, check it is 64 hex
 T2=$(ask T2)
 T3=$(ask T3)
 
+# SSH_PASSWORDS=1: log in with the root passwords (typed by you; ssh asks on the terminal, not on stdin) when the
+# SSH key is not installed. Default: key only (BatchMode, never asks).
+BATCH=(-o BatchMode=yes); [ -n "${SSH_PASSWORDS:-}" ] && BATCH=(-o PreferredAuthentications=password,keyboard-interactive)
 run() {  # run <host> <script text>: the script (with the keys in it) goes over stdin, never to disk or argv
-    ssh -o ConnectTimeout=10 -o BatchMode=yes "$1" 'bash -s' <<<"$2" || echo "($1 reported an error; continuing, step 4 checks the result)"
+    [ -n "${SSH_PASSWORDS:-}" ] && echo "   (password for $1)"
+    ssh -o ConnectTimeout=10 "${BATCH[@]}" "$1" 'bash -s' <<<"$2" || echo "($1 reported an error; continuing, step 4 checks the result)"
 }
 
 echo "== 1/4 middleware: t2"
@@ -54,11 +58,14 @@ run "$PC" "T3_KEY=$T3
 $(cat "$R/pc-tunnels.sh")"
 unset T2 T3
 
-echo "== 4/4 API through the chain"
+echo "== 4/4 dev2 through the chain (frontend -> middleware -> t2 proxy -> t3 PC)"
+# The plain /api ping goes to dev1, which never stops during a cut: it proves nothing about t2/t3.
+# Host chain.middleware.internal makes the middleware send the request down the chain to dev2.
 for i in 1 2 3 4 5 6; do
-    r=$(curl -s -m 10 http://203.0.113.10/api/method/ping || true)
-    [[ "$r" == *pong* ]] && { echo "OK: $r"; exit 0; }
+    c=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Host: chain.middleware.internal" http://203.0.113.10/api/method/ping || true)
+    [ "$c" = "200" ] && { echo "OK: dev2 answers 200 through t2 + t3"; exit 0; }
     sleep 5
 done
-echo "API not answering yet ($r). Check: swanctl --list-sas on the proxy and the PC."
+echo "dev2 NOT reachable yet (HTTP $c). t2/t3 are not both up: run this script again (safe to repeat)."
+echo "Check: swanctl --list-sas on the proxy and the PC."
 exit 1

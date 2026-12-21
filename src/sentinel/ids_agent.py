@@ -3,6 +3,8 @@ Detectors:
   * port-scan / host sweep: raw AF_PACKET sniffer counting distinct SYN targets per source
   * Suricata eve.json alerts (if Suricata is installed)
   * SSH brute force from the auth log
+  * this server scanning others (outbound scan) and direct scans of a core server's public card
+  * host watch (hostwatch.py): logins, file changes, malware / miners, reverse shells, odd outbound traffic
 Everything is reported to the controller via signed alerts."""
 import collections, json, os, re, socket, struct, threading, time
 from .alerts import emit
@@ -11,24 +13,106 @@ from .common import config, log
 L = log("ids")
 
 
-def sniff(ifaces, allow, window, threshold):
+def default_iface():
+    """The card with the default route = the public card (read at run time, never assumed)."""
+    try:
+        for line in open("/proc/net/route").read().splitlines()[1:]:
+            x = line.split()
+            if x[1] == "00000000":
+                return x[0]
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+class Targets:
+    """Distinct targets per key inside a sliding time window."""
+
+    def __init__(self, window):
+        self.w, self.d, self.pruned = window, collections.defaultdict(dict), time.time()
+
+    def add(self, key, target, now):
+        d = self.d[key]
+        d[target] = now
+        for k in [k for k, ts in d.items() if now - ts > self.w]:
+            del d[k]
+        if now - self.pruned > 60:  # forget sources that went quiet (the internet sends a lot of one-off noise)
+            self.pruned = now
+            for k in [k for k, v in self.d.items() if not v or now - max(v.values()) > self.w]:
+                del self.d[k]
+        return d
+
+
+def sniff(ifaces, allow, window, threshold, out_scan=None, core_scan=None):
+    """ifaces: tunnel cards, every inbound scan there is an attack from a neighbour (lateral movement).
+    out_scan: {"window", "threshold"}: THIS server scanning others (someone inside looking for the next host).
+    core_scan: {"iface": "auto"|name, "window", "threshold"}: scans of a server that should be invisible on the
+    internet (proxy, PC) arriving on its public card."""
     # SOCK_DGRAM: packets start at the IP header on every card, including the tunnel cards (ipsec-tN), which
     # have no Ethernet header. So attacks arriving THROUGH a tunnel (one server attacking its neighbour) are seen.
     s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(0x0003))
     seen = collections.defaultdict(dict)  # src -> {(dst,port): ts}
+    me = config().get("node", socket.gethostname())
+    out_t = Targets(out_scan["window"]) if out_scan else None
+    pub = None
+    if core_scan:
+        pub = core_scan.get("iface", "auto")
+        pub = default_iface() if pub == "auto" else pub
+        core_t, core_once = Targets(core_scan.get("window", 60)), {}
+        L.info("watching the public card %s for direct scans of this server", pub)
     L.info("sniffer on %s", ifaces or "all interfaces")
     while True:
         pkt, addr = s.recvfrom(65535)
-        if addr[0] == "lo" or (ifaces and addr[0] not in ifaces) or addr[2] == socket.PACKET_OUTGOING:
-            continue  # loopback is the host talking to itself (e.g. DNS stub 127.0.0.53), never an attacker
-        if addr[1] != 0x0800 or len(pkt) < 20 or pkt[0] >> 4 != 4:  # IPv4 only
-            continue
+        if addr[0] == "lo" or addr[1] != 0x0800 or len(pkt) < 20 or pkt[0] >> 4 != 4:
+            continue  # loopback is the host talking to itself (e.g. DNS stub 127.0.0.53), never an attacker; IPv4 only
         ihl = (pkt[0] & 0x0F) * 4
         proto = pkt[9]
         src, dst = socket.inet_ntoa(pkt[12:16]), socket.inet_ntoa(pkt[16:20])
+        t, now = ihl, time.time()
+        if addr[2] == socket.PACKET_OUTGOING:
+            if not out_t or dst.startswith("127."):
+                continue
+            target = None
+            if proto == 6 and len(pkt) >= t + 14:
+                flags = pkt[t + 13]
+                if flags & 0x02 and not flags & 0x10:  # a new connection attempt (SYN)
+                    target = (dst, struct.unpack("!H", pkt[t + 2:t + 4])[0])
+            elif proto == 17 and len(pkt) >= t + 4:
+                dport = struct.unpack("!H", pkt[t + 2:t + 4])[0]
+                if dport not in (53, 123, 5353):
+                    target = (dst, "u%d" % dport)
+            elif proto == 1 and len(pkt) > t and pkt[t] == 8:  # ping sweep
+                target = (dst, "ping")
+            if target:
+                d = out_t.add("me", target, now)
+                if len(d) >= out_scan["threshold"]:
+                    hosts = sorted({str(k[0]) for k in d})
+                    emit("outbound-scan", "critical", f"{me} itself",
+                         f"{me} itself is scanning: {len(d)} targets in {out_scan['window']}s "
+                         f"({len(hosts)} hosts, e.g. {', '.join(hosts[:5])}). Someone inside is looking for the next server.",
+                         key="outscan")
+            continue
         if src in allow or src.startswith("127."):
             continue
-        t = ihl
+        if pub and addr[0] == pub and addr[0] not in ifaces:  # direct hit on the core's public card
+            if proto == 6 and len(pkt) >= t + 14:
+                flags = pkt[t + 13]
+                if not (flags & 0x02) or (flags & 0x10):
+                    continue
+                target = struct.unpack("!H", pkt[t + 2:t + 4])[0]
+            elif proto == 17 and len(pkt) >= t + 4:
+                target = "u%d" % struct.unpack("!H", pkt[t + 2:t + 4])[0]
+            else:
+                continue
+            d = core_t.add(src, target, now)
+            if len(d) >= core_scan.get("threshold", 12) and now - core_once.get(src, 0) > 3600:
+                core_once[src] = now
+                emit("core-scan", "high", src, f"scanned {me} directly on its public address: "
+                                               f"{len(d)} ports in {core_scan.get('window', 60)}s "
+                                               f"({','.join(sorted(map(str, d))[:15])})")
+            continue
+        if ifaces and addr[0] not in ifaces:
+            continue
         if proto == 1 and len(pkt) >= t + 8:  # host-discovery probes = first packets of a scan
             itype, plen = pkt[t], struct.unpack("!H", pkt[2:4])[0] - ihl - 8
             if itype in (13, 17):
@@ -140,11 +224,15 @@ def main():
     c = config()["ids"]
     allow = set(c.get("allowlist", []))
     jobs = [threading.Thread(target=sniff, args=(c.get("interfaces", []), allow,
-                                                  c.get("scan_window", 5), c.get("scan_threshold", 8)), daemon=True),
+                                                  c.get("scan_window", 5), c.get("scan_threshold", 8),
+                                                  c.get("outbound_scan"), c.get("core_scan")), daemon=True),
             threading.Thread(target=suricata, args=(c.get("suricata_eve", "/var/log/suricata/eve.json"),
                                                      set(c.get("suricata_ignore_categories", ["Generic Protocol Command Decode"])),
                                                      c.get("suricata_open_ports")), daemon=True),
             threading.Thread(target=sshlog, args=(c.get("auth_log", "/var/log/auth.log"),), daemon=True)]
+    if c.get("hostwatch") is not None:
+        from . import hostwatch
+        hostwatch.start()
     if c.get("ban_every"):
         jobs.append(threading.Thread(target=banner, args=(c["ban_every"], c.get("ban_jail", "recidive")), daemon=True))
     for j in jobs:
