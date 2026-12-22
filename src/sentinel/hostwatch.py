@@ -478,6 +478,67 @@ def split_hp(s):
     return (h[7:] if h.startswith("::ffff:") else h), int(p) if p.isdigit() else 0
 
 
+# ---------------- trusted system traffic (never "new outbound connection") ----------------
+# Ubuntu's own update jobs (snapd, apt, fwupd, Ubuntu Pro, motd-news) talk to Canonical / mirror servers a few times
+# a day. Matched by the program's exact path (an attacker's copy in /tmp does not match) or by the destination being
+# one of these update hosts (re-resolved regularly: their addresses change). Only ports 80 / 443 to public addresses.
+TRUSTED_PROGRAMS = ["/snap/snapd/*/usr/lib/snapd/snapd", "/usr/lib/snapd/snapd",
+                    "/usr/lib/apt/methods/http", "/usr/lib/apt/methods/https",
+                    "/usr/libexec/fwupd/fwupd", "/usr/lib/fwupd/fwupd"]
+TRUSTED_HOSTS = ["api.snapcraft.io", "search.apps.ubuntu.com", "dashboard.snapcraft.io", "storage.snapcraftcontent.com",
+                 "motd.ubuntu.com", "contracts.canonical.com", "esm.ubuntu.com", "security.ubuntu.com",
+                 "archive.ubuntu.com", "changelogs.ubuntu.com", "keyserver.ubuntu.com", "entropy.ubuntu.com",
+                 "livepatch.canonical.com", "fwupd.org", "cdn.fwupd.org", "api.launchpad.net"]
+
+
+def apt_hosts():
+    """Hostnames of this server's own apt mirrors (sources.list, *.list, deb822 *.sources)."""
+    hosts = set()
+    for f in ["/etc/apt/sources.list"] + glob.glob("/etc/apt/sources.list.d/*.list") + \
+            glob.glob("/etc/apt/sources.list.d/*.sources"):
+        try:
+            hosts |= set(re.findall(r"https?://([A-Za-z0-9.-]+)", open(f).read()))
+        except OSError:
+            continue
+    return hosts
+
+
+def resolve_all(hosts):
+    ips = set()
+    for h in hosts:
+        try:
+            ips |= {ai[4][0] for ai in socket.getaddrinfo(h, 443, proto=socket.IPPROTO_TCP)}
+        except OSError:
+            continue
+    return ips
+
+
+class Trusted:
+    def __init__(self, c):
+        import fnmatch
+        self.match = fnmatch.fnmatch
+        self.progs = c.get("trusted_programs", TRUSTED_PROGRAMS)
+        self.hosts = set(c.get("trusted_hosts", TRUSTED_HOSTS))
+        self.ips, self.when = set(), 0.0
+
+    def refresh(self, force=False):
+        if force and time.time() - self.when < 60:
+            return  # at most once a minute on demand
+        if force or time.time() - self.when > 1800:
+            self.ips, self.when = resolve_all(self.hosts | apt_hosts()), time.time()
+
+    def ok(self, exe, rip, rp):
+        if rp not in (80, 443):
+            return False
+        if any(self.match(exe, g) for g in self.progs):
+            return True
+        self.refresh()
+        if rip in self.ips:
+            return True
+        self.refresh(force=True)  # the CDN may have rotated to a new address: look again before alerting
+        return rip in self.ips
+
+
 def network():
     c = C()
     every = c.get("net_every", 5)
@@ -494,6 +555,8 @@ def network():
     except (OSError, ValueError, KeyError):
         base = {"out": set(), "listen": set(), "learn_until": time.time() + learn}
         L.info("learning normal network use for %d s (only mining ports alert meanwhile)", learn)
+    base["out"] |= set(c.get("known_out", []))  # expected chain traffic from the config (independent of learning)
+    trusted = Trusted(c)
     sent, sent_last, exfil_once = collections.defaultdict(collections.deque), {}, Once(again=3600)
 
     def save():
@@ -546,6 +609,8 @@ def network():
             key = f"{p['exe']}|{rip}|{rp}" if cls == "internal" else f"{p['exe']}|{cls}|{rp}"
             if key in base["out"]:
                 continue
+            if cls == "public" and trusted.ok(p["exe"], rip, rp):
+                continue  # Ubuntu's own update jobs / update servers: not reported, not learned
             base["out"].add(key)
             changed = True
             if learning:

@@ -31,6 +31,13 @@ ADMIN_PUBKEYS = ["~/.ssh/uat_ed25519.pub"]  # read on this laptop at build time;
 # the admin laptop's three public addresses (multi-WAN office line, 2026-12-21). Never auto-banned; a password login
 # from them is a notice, not an incident. Admin addresses only: never a server's address.
 ADMIN_IPS = ["192.0.2.11", "192.0.2.12", "192.0.2.13"]
+KNOWN_OUT = {
+    "frontend": ["/usr/sbin/nginx|172.31.1.2|443"],                                  # site -> middleware (t1)
+    "middleware": ["/usr/sbin/nginx|public|443",                                     # dev1 (Frappe Cloud)
+                   "/usr/sbin/nginx|172.31.2.2|443", "/usr/sbin/nginx|172.31.2.2|9000"],  # chain + alert forwarder
+    "proxy": ["/usr/sbin/nginx|172.31.3.2|443"],                                     # chain -> PC (t3)
+    "pc": ["/usr/sbin/nginx|public|443"],                                            # dev2 (Frappe Cloud)
+}
 OPEN_PORTS = {"frontend": [22, 80, 443], "middleware": [22, 443], "proxy": [22, 443], "pc": [22, 443]}
 
 
@@ -95,7 +102,10 @@ def hostwatch(node):
             "cpu_allow": ["Suricata-Main", "suricata", "apt", "apt-get", "dpkg", "unattended-upgr", "http", "https",
                           "gzip", "xz", "update-initramf", "mandb", "snapd", "fail2ban-server", "suricata-update"],
             "exfil_mb": 200, "exfil_window_seconds": 600,
-            "heartbeat_every": 30}
+            "heartbeat_every": 30,
+            # expected traffic of the chain itself, so it never depends on what happened during learning
+            # (key format: program|tunnel address|port, or program|public|port)
+            "known_out": KNOWN_OUT[node]}
 
 
 def config(node, S):

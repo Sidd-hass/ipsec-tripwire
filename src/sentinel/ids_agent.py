@@ -101,7 +101,12 @@ def sniff(ifaces, allow, window, threshold, out_scan=None, core_scan=None):
                     continue
                 target = struct.unpack("!H", pkt[t + 2:t + 4])[0]
             elif proto == 17 and len(pkt) >= t + 4:
-                target = "u%d" % struct.unpack("!H", pkt[t + 2:t + 4])[0]
+                sport, dport = struct.unpack("!HH", pkt[t:t + 4])
+                # replies to our own lookups (DNS 53, NTP 123, QUIC 443 ...) arrive on random high ports: not a scan.
+                # A UDP scan probes well-known ports (< 1024).
+                if sport in (53, 123, 443, 853, 5353) or dport >= 1024:
+                    continue
+                target = "u%d" % dport
             else:
                 continue
             d = core_t.add(src, target, now)

@@ -10,7 +10,8 @@ bantime.maxtime = 1w
 findtime = 10m
 maxretry = 5
 # Never ban: loopback and the tunnel addresses. Add your admin/office IPs here (space separated).
-ignoreip = 127.0.0.1/8 ::1 172.31.0.0/16
+# office static IPs (admin) are never banned by fail2ban (also in Sentinel never_ban / admin_ips)
+ignoreip = 127.0.0.1/8 ::1 172.31.0.0/16 192.0.2.11 192.0.2.12 192.0.2.13
 # Own public IP is never banned (ignoreself = true, the default). Never put another server's public IP here:
 # servers only talk to each other through the tunnels, which are already covered by 172.31.0.0/16.
 

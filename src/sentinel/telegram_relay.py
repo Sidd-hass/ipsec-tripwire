@@ -246,10 +246,11 @@ def render_main(m):
     if k in ("incident_opened", "new_attacker", "detection") and m.get("detection") in INSIDE:
         return render_inside(m)
     if k == "sensor_down":
-        what = SENSOR.get(m.get("sensor"), m.get("sensor"))
+        # NOT named "what": a local of that name would hide the what() helper in this whole function
+        sensor_name = SENSOR.get(m.get("sensor"), m.get("sensor"))
         why = (f"has been silent for {m.get('silent_for_s', 0) // 60} min: stopped, crashed, or the server / tunnel is down"
                if m.get("sensor") == "agent" else "is not running")
-        return (f"⚠️ <b>Blind spot on the {esc(server(m.get('node', '?')))}</b>: {esc(what)} {esc(why)}.\n"
+        return (f"⚠️ <b>Blind spot on the {esc(server(m.get('node', '?')))}</b>: {esc(sensor_name)} {esc(why)}.\n"
                 "An intruder may have switched it off. Check the server.")
     if k == "sensor_back":
         d = m.get("down_for_s") or 0
