@@ -1,0 +1,53 @@
+# test-pc VM: /etc/fail2ban/jail.local = the REAL PC's live jail.local (jails sshd + recidive, web jails off)
+# with two VM-only changes: 192.168.122.1 (the laptop, on the VM network) is never banned, and sshd reads the
+# systemd journal (no SSH lines in auth.log on 26.04). Install: /etc/fail2ban/jail.local
+# Sentinel UAT: /etc/fail2ban/jail.local (the same file on all four servers; web jails switched on per server)
+# Bans go into fail2ban's OWN nftables table (inet f2b-table). They never touch the iptables rules saved by
+# iptables-persistent (middleware, proxy) nor the PC's ufw rules, and `netfilter-persistent save` can't capture them.
+[DEFAULT]
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+bantime  = 1h
+# repeat offenders: 1h, 2h, 4h ... up to 1 week
+bantime.increment = true
+bantime.maxtime = 1w
+findtime = 10m
+maxretry = 5
+# Never ban: loopback and the tunnel addresses. Add your admin/office IPs here (space separated).
+# office static IPs (admin) are never banned by fail2ban (also in Sentinel never_ban / admin_ips)
+ignoreip = 127.0.0.1/8 ::1 172.31.0.0/16 192.168.122.1 192.0.2.11 192.0.2.12 192.0.2.13
+
+[sshd]
+enabled = true
+# Ubuntu 26.04: SSH logins are only in the systemd journal
+backend = systemd
+# also failed key exchanges and pre-auth disconnects (scanners)
+mode    = aggressive
+maxretry = 4
+
+[recidive]                        # banned 3 times in a day -> banned on every port for a week
+enabled  = true
+bantime  = 1w
+findtime = 1d
+maxretry = 3
+
+# ---- web jails: only on servers with a PUBLIC nginx (frontend; middleware while its port 80 is open) ----
+[nginx-badbots-sentinel]          # scanner / attack-tool user agents: banned on the first request
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+filter   = nginx-badbots-sentinel
+maxretry = 1
+bantime  = 1d
+
+[nginx-botsearch]                 # probing for /wp-login.php, /phpmyadmin, /.env ... that return 404
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+maxretry = 3
+
+[nginx-bad-request]               # malformed requests (400)
+enabled  = false
+port     = http,https
+logpath  = /var/log/nginx/access.log
+maxretry = 5

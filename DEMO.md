@@ -424,27 +424,26 @@ only the Linux root user, `sudo mariadb`) and the app user the API logs in with.
 the database: it only decides whether MariaDB and the API **may run**. (On the test VM the app user is
 `ppapp`/`ppapp`; the real backend has its own strong password.)
 
-**Is the admin key one-time?** No. You choose it once (`python3 -m sentinel.lockdown hash` prints its hash for the
-config) and it works for every unlock. You can change it at any time (below); the old key then stops working.
+**Is the admin key one-time?** No. You choose it once and it works for every unlock. You can change it at any time
+with `set-key` (below); the old key then stops working. Every way of entering a new key asks it twice.
 One key today; a second (e.g. a sealed backup) is a small change if wanted.
 
-**What if it is lost?** It can't be recovered (only the hash exists), but **root on the PC can set a new key**, even
-while locked. Laptop: `SENTINEL_CONFIG=/dev/null PYTHONPATH=src python3 -m sentinel.lockdown hash` (new key →
-hash). On the PC as root:
+**What if it is lost?** It can't be recovered (only the hash exists), but **root on the PC can set a new key**.
+
+**Lost or mistyped admin key? Set a new one on the PC itself** (as root; works while locked):
 ```bash
-python3 - <<'PYEOF'
-import json, getpass
-p = "/etc/sentinel/sentinel.json"; c = json.load(open(p))
-h = getpass.getpass("NEW admin key HASH: ").strip(); assert h.startswith("pbkdf2_sha256$")
-c["isolation_agent"]["lockdown"]["admin_key_hash"] = h
-json.dump(c, open(p, "w"), indent=1)
-print("new admin key hash set")
-PYEOF
-systemctl restart sentinel-isolation
-SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown unlock    # NEW key
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown set-key
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown unlock     # with the NEW key
 ```
-Don't delete the lock files by hand: the agent remembers the lock (`/var/lib/sentinel/db-lock.json`), puts it back
-within 5 s and reports a *LOCK BREACH*.
+- `set-key` asks the new key **twice** (hidden); if they differ or it is shorter than 12 characters, **nothing
+  changes**. Save the key in your password manager first.
+- It writes only the new key's hash into `/etc/sentinel/sentinel.json`; the lock stays as it is; the **old key stops
+  working at once**. No restart needed.
+- Telegram: *🔑 The admin key was changed on the PC*, and the file watcher on the PC reports *"file-change:
+  /etc/sentinel/sentinel.json changed"* with a Detach button: that was you, press **Keep connected**. If it was
+  not you, someone has root on the PC: press **Detach**.
+- Each wrong key makes the next try wait longer (3 s, 6 s … 60 s): normal.
+- Don't delete the lock files by hand: the agent puts the lock back within 5 s and reports a *LOCK BREACH*.
 
 **How safe is it?** Not encryption (by choice). It stops: the services coming back by themselves, starts by
 mistake, an attacker **without root**, and anyone with only Telegram, the controller or the tunnels. It does not

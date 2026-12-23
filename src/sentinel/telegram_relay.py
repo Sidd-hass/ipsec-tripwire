@@ -2,6 +2,8 @@
  * receives signed events from the air-gapped controller -> posts them to your Telegram channel/group
  * attacker activity is batched (one message every few seconds, not one per request)
  * bot commands (only from the configured chat): /status  /incident [id]  /trail <ip>  /detach  /help
+ * mute / unmute (admins): silence the outside-attacker and crawler alerts in Telegram. The controller still
+   detects, bans and records everything; the Detach flow and every serious alert are always sent.
  * buttons under attack alerts: [Detach backend] -> "are you sure?" -> controller cuts the backend off.
    Only Telegram users listed in TELEGRAM_ADMIN_IDS may press them. Telegram can detach, never reconnect.
 Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ADMIN_IDS   (see build/telegram.env)"""
@@ -132,6 +134,8 @@ def edit_text(mid, text, buttons):
 
 
 def post_event(m):
+    if muted(m):
+        return
     k, inc = m["kind"], m.get("incident")
     with alert_lock:
         if k == "incident_opened":
@@ -161,6 +165,161 @@ def post_event(m):
     if k == "detection" and ALERT_MSG.get(inc) and m.get("detection") not in INSIDE:
         rows = None  # never a second Detach button for the same incident
     send(render(m), buttons=rows)
+
+
+# ---------------- mute / unmute ----------------
+# "mute" silences only the NOISE in Telegram: attackers and crawlers seen at the edge (level 1), the "still trying"
+# trails and the ban confirmations. Never muted: anything about the Detach flow (cut, reconnect, failed cut,
+# database lock), attacks from inside a server, attacks past the edge (level 2/3), automatic cuts, blind spots,
+# tunnels, logins, config changes. The controller is not affected: it still detects, bans and records everything.
+MUTE_FILE = os.environ.get("SENTINEL_TELEGRAM_MUTE_FILE", "/var/lib/sentinel/telegram-mute.json")
+NOISE_KINDS = {"incident_opened", "new_attacker", "detection", "activity", "ip_banned"}
+REMIND_EVERY = 24 * 3600
+mute_lock = threading.Lock()
+
+
+def _mute_default():
+    return {"on": False, "until": 0, "by": "", "since": 0, "reminded": 0,
+            "held": 0, "kinds": {}, "ips": [], "banned": 0, "incidents": []}
+
+
+def load_mute():
+    try:
+        with open(MUTE_FILE) as f:
+            return {**_mute_default(), **json.load(f)}
+    except (OSError, ValueError):
+        return _mute_default()
+
+
+def save_mute():
+    try:
+        tmp = MUTE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(MUTE, f)
+        os.replace(tmp, MUTE_FILE)
+    except OSError as e:
+        L.error("could not save the mute state to %s: %s (kept in memory)", MUTE_FILE, e)
+
+
+MUTE = load_mute()
+
+
+def is_noise(m):
+    """True for the alerts 'mute' silences: outside attackers / crawlers at the edge, never the serious ones."""
+    k = m.get("kind")
+    if k not in NOISE_KINDS:
+        return False
+    if k in ("activity", "ip_banned"):
+        return True
+    if m.get("detection") in INSIDE:          # someone inside one of our servers: always sent
+        return False
+    if (m.get("level") or 1) >= 2:            # got past the edge: always sent
+        return False
+    if m.get("auto_cut") is True:             # this alert cut the backend automatically: always sent
+        return False
+    return True
+
+
+def _held_summary(st):
+    if not st["held"]:
+        return "Nothing was held back."
+    kinds = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in sorted(st["kinds"].items(), key=lambda x: -x[1]))
+    ips = len(st["ips"])
+    return (f"While muted: <b>{st['held']}</b> alert messages held back ({esc(kinds)}), from "
+            f"<b>{ips}{'+' if ips >= 500 else ''}</b> addresses, <b>{st['banned']}</b> bans, "
+            f"{len(st['incidents'])} incidents. All of it is recorded: /incident, /trail &lt;ip&gt;, ./sentinel status.")
+
+
+def _dur(secs):
+    secs = int(secs)
+    d, h, mi = secs // 86400, secs % 86400 // 3600, secs % 3600 // 60
+    return " ".join(x for x in (f"{d} d" if d else "", f"{h} h" if h else "", f"{mi} min" if mi or not (d or h) else "") if x)
+
+
+def muted(m):
+    """Called for every event: True = do not send it to Telegram (it is counted and logged instead)."""
+    with mute_lock:
+        if not MUTE["on"] or not is_noise(m):
+            return False
+        MUTE["held"] += 1
+        MUTE["kinds"][m["kind"]] = MUTE["kinds"].get(m["kind"], 0) + 1
+        if m.get("src") and m["src"] not in MUTE["ips"] and len(MUTE["ips"]) < 500:
+            MUTE["ips"].append(m["src"])
+        if m["kind"] == "ip_banned":
+            MUTE["banned"] += 1
+        if m.get("incident") and m["incident"] not in MUTE["incidents"] and len(MUTE["incidents"]) < 500:
+            MUTE["incidents"].append(m["incident"])
+        save_mute()
+    L.info("muted (not sent to Telegram): %s %s %s", m.get("kind"), m.get("src", ""), m.get("detection", ""))
+    return True
+
+
+def parse_duration(arg):
+    """'30m', '2h', '1d' -> seconds; None = until unmute."""
+    if not arg:
+        return None
+    arg = arg.strip().lower()
+    unit = {"m": 60, "h": 3600, "d": 86400}.get(arg[-1:])
+    if not unit or not arg[:-1].isdigit() or not 0 < int(arg[:-1]) * unit <= 30 * 86400:
+        raise ValueError
+    return int(arg[:-1]) * unit
+
+
+def set_mute(on, by, secs=None):
+    """Turn the mute on/off; returns the text to post. on=False returns what was held back."""
+    with mute_lock:
+        was = dict(MUTE)
+        now = time.time()
+        if on:
+            MUTE.update(_mute_default() if not was["on"] else {})
+            MUTE.update({"on": True, "by": by, "since": was["since"] if was["on"] else now,
+                         "until": now + secs if secs else 0, "reminded": now})
+        else:
+            MUTE.clear(); MUTE.update(_mute_default())
+        save_mute()
+    if on:
+        until = f"for {_dur(secs)} (until {t(now + secs)})" if secs else "until someone sends <b>unmute</b>"
+        L.warning("attack alerts muted by %s %s", by, "for %ss" % secs if secs else "until unmute")
+        return (f"🔕 <b>Attacker and crawler alerts muted</b> by {esc(by)}, {until}.\n\n"
+                "Still sent: Detach / reconnect / failed cut, database lock and unlock, anything from inside a "
+                "server, attacks that get past the edge, automatic cuts, blind spots, tunnels down, logins.\n"
+                "The backend still detects, bans and records every attack. Send <b>unmute</b> to turn them back on.")
+    if not was["on"]:
+        return "🔔 Attack alerts are not muted."
+    L.warning("attack alerts unmuted by %s after %s", by, _dur(time.time() - was["since"]))
+    return (f"🔔 <b>Attacker and crawler alerts are ON again</b> ({esc(by)}; muted for "
+            f"{_dur(time.time() - was['since'])} by {esc(was['by'])}).\n" + _held_summary(was))
+
+
+def mute_watch():
+    """Ends a timed mute, and reminds once a day that alerts are still muted."""
+    while True:
+        time.sleep(30)
+        try:
+            now = time.time()
+            with mute_lock:
+                on, until, reminded, since = MUTE["on"], MUTE["until"], MUTE["reminded"], MUTE["since"]
+            if not on:
+                continue
+            if until and now >= until:
+                send(set_mute(False, "the timer"))
+            elif now - reminded >= REMIND_EVERY:
+                with mute_lock:
+                    MUTE["reminded"] = now
+                    summary = _held_summary(MUTE)
+                    save_mute()
+                send(f"🔕 Reminder: attacker and crawler alerts have been muted for {_dur(now - since)}. "
+                     f"{summary}\nSend <b>unmute</b> to turn them back on.")
+        except Exception as e:
+            L.exception("mute watch: %s", e)
+
+
+def mute_status_line():
+    with mute_lock:
+        if not MUTE["on"]:
+            return "🔔 Attack alerts: on"
+        until = f" until {t(MUTE['until'])}" if MUTE["until"] else " until unmute"
+        return f"🔕 Attack alerts: MUTED by {esc(MUTE['by'])}{until} ({MUTE['held']} held back)"
 
 
 # ---------------- buttons ----------------
@@ -276,6 +435,12 @@ def render_main(m):
         head = "🔓 <b>Database unlocked</b>" if m.get("healthy") else "⚠️ <b>Database unlocked but NOT healthy</b>"
         return (f"{head} on the {esc(server(m.get('node', '?')))} with the admin key "
                 f"(locked for {d // 3600} h {d % 3600 // 60} min).\n" + esc("; ".join(m.get("steps", []))))
+    if k == "admin_key_changed":
+        return (f"🔑 <b>The admin key was changed on the {esc(server(m.get('node', '?')))}</b> (by root on that server). "
+                "The old key no longer works. "
+                + ("The database is still LOCKED: unlock it with the new key." if m.get("locked")
+                   else "The database is not locked; the new key is for the next unlock.")
+                + "\nNot you? Someone has root on that server: press Detach.")
     if k == "config_changed":
         return (f"📝 Config file {esc(m.get('change'))} on the {esc(server(m.get('node', '?')))}: "
                 f"<code>{esc(m.get('path'))}</code>\nIf this wasn't you or your team, treat it as an intrusion.")
@@ -393,6 +558,8 @@ class H(JSONHandler):
             return
         self.send_json(202, {"ok": True})
         if m["kind"] == "activity":
+            if muted(m):
+                return
             with batch_lock:
                 BATCH.append(m)
         else:
@@ -460,7 +627,7 @@ def handle_cmd(text):
     cmd = parts[0].split("@")[0].lower() if parts else ""
     try:
         if cmd == "/status":
-            s = cmd_status()
+            s = cmd_status() + "\n" + mute_status_line()
             return (s, None if "CUT OFF" in s else [[btn("🔴 Detach backend", "d")]])
         if cmd == "/incident":
             s = controller_state()
@@ -475,7 +642,9 @@ def handle_cmd(text):
             return ("/status: is the main backend connected or cut off?\n"
                     "/detach [reason]: cut the main backend off NOW, no alert needed\n"
                     "/incident: what happened in the latest attack\n"
-                    "/trail &lt;ip&gt;: everything one attacker tried")
+                    "/trail &lt;ip&gt;: everything one attacker tried\n"
+                    "mute [30m|2h|1d]: silence attacker and crawler alerts (the Detach flow and serious alerts still come)\n"
+                    "unmute: turn them back on (shows what was held back)")
     except Exception as e:
         return f"⚠️ I can't reach the controller right now ({esc(e)})."
     return None
@@ -560,6 +729,39 @@ def on_button(cq):
     answer("Unknown button.")
 
 
+def sender(msg):
+    """(allowed, short name, who-for-logs, refusal text). Groups: only TELEGRAM_ADMIN_IDS; channel posts are
+    trusted (only channel admins can post in a channel)."""
+    user = msg.get("from")
+    if user:
+        uid = str(user.get("id", ""))
+        name = (user.get("first_name", "") + " " + user.get("last_name", "")).strip() or user.get("username") or uid
+        if uid not in ADMINS:
+            return (False, name, f"{name} ({uid})",
+                    f"⛔ You are not allowed to do this. Your Telegram id is {esc(uid)}; "
+                    "an admin can add it to TELEGRAM_ADMIN_IDS.")
+        return True, name, f"{name} (Telegram id {uid})", ""
+    name = msg.get("author_signature") or "a channel admin"
+    return True, name, f"{name} (channel post)", ""
+
+
+def mute_cmd(msg, text):
+    """mute [30m|2h|1d] / unmute typed in the group."""
+    ok, name, who, refusal = sender(msg)
+    words = text.split()
+    cmd = words[0].split("@")[0].lower().lstrip("/")
+    if not ok:
+        L.warning("%s from a non-admin: %s", cmd, who)
+        return refusal
+    if cmd == "unmute":
+        return set_mute(False, name)
+    try:
+        secs = parse_duration(words[1] if len(words) > 1 else "")
+    except ValueError:
+        return "Use: <b>mute</b> (until unmute), or <b>mute 30m</b> / <b>mute 2h</b> / <b>mute 1d</b> (at most 30 days)."
+    return set_mute(True, name, secs)
+
+
 def detach_now(msg, text):
     """/detach [reason] typed in the channel: cut the backend off immediately, no alert or button needed.
     In a group the sender must be in TELEGRAM_ADMIN_IDS. In a channel only channel admins can post at all,
@@ -603,8 +805,12 @@ def poll_commands():
                 if str(msg.get("chat", {}).get("id")) != str(CHAT):
                     continue  # ignore everyone except your channel/group
                 text = msg.get("text", "").strip()
-                if text.split("@")[0].lower().split(" ")[0] in ("/detach", "detach"):
+                first = text.split("@")[0].lower().split(" ")[0]
+                if first in ("/detach", "detach"):
                     send(detach_now(msg, text))
+                    continue
+                if first in ("/mute", "mute", "/unmute", "unmute"):
+                    send(mute_cmd(msg, text))
                     continue
                 reply, rows = handle(text)
                 if reply:
@@ -620,6 +826,9 @@ def poll_commands():
 def main():
     c = config()["telegram"]
     threading.Thread(target=flush_batches, daemon=True).start()
+    threading.Thread(target=mute_watch, daemon=True).start()
+    if MUTE["on"]:
+        L.warning("attack alerts are MUTED (since %s, by %s)", t(MUTE["since"]), MUTE["by"])
     if TOKEN:
         threading.Thread(target=poll_commands, daemon=True).start()
     else:

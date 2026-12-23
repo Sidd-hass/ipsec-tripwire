@@ -38,6 +38,8 @@ msgs += [dict(kind="ip_banned", ts=now, src="203.0.113.5", sensor="frontend", da
          dict(kind="db_unlock_refused", ts=now, node="pc", failed=2),
          dict(kind="db_unlocked", ts=now, node="pc", steps=["mariadb: running"], healthy=True, locked_for_s=4000),
          dict(kind="db_unlocked", ts=now, node="pc", steps=["pp-backend: NOT healthy"], healthy=False),
+         dict(kind="admin_key_changed", ts=now, node="pc", locked=True),
+         dict(kind="admin_key_changed", ts=now, node="pc", locked=False),
          dict(kind="something_new", ts=now)]
 bad = 0
 for m in msgs:

@@ -59,9 +59,11 @@ PY
         -e PYTHONPATH=/opt/sentinel -v "$SRC":/opt/sentinel/sentinel:ro -v "$ST/ctrl.json":/etc/sentinel/sentinel.json:ro \
         -v "$PWD/files/fake_relay.py":/opt/fake_relay.py:ro -v "$PWD/files/ctrl-entry.sh":/opt/ctrl-entry.sh:ro \
         -v "$ST/ctrl":/data --entrypoint bash $IMG /opt/ctrl-entry.sh >/dev/null
+    # the PC's /etc/sentinel is a writable folder (not a read-only file): "lockdown set-key" rewrites the config
+    mkdir -p "$ST/pcetc" && cp "$ST/pc.json" "$ST/pcetc/sentinel.json" && chmod 600 "$ST/pcetc/sentinel.json"
     docker run -d --name $PC --hostname pc-sim --network $NET --restart always \
         --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
-        -v "$SRC":/opt/sentinel/sentinel:ro -v "$ST/pc.json":/etc/sentinel/sentinel.json:ro $IMG >/dev/null
+        -v "$SRC":/opt/sentinel/sentinel:ro -v "$ST/pcetc":/etc/sentinel $IMG >/dev/null
     echo "waiting for MariaDB..."; for i in $(seq 40); do pc "mariadb-admin ping --silent" 2>/dev/null && break; sleep 1; done
     pc "mariadb < /opt/pp-backend/dbinit.sql && echo 'dummy t3 tunnel config' > /etc/swanctl/conf.d/t3.conf"
     sleep 2; "$0" status ;;
@@ -82,6 +84,7 @@ unlock)
     read -rsp "admin key: " K; echo
     printf '%s\n' "$K" | docker exec -i $PC bash -c 'cd /opt/sentinel && SENTINEL_CONFIG=/etc/sentinel/sentinel.json python3 -m sentinel.lockdown unlock' ;;
 telegram) docker exec $CTRL cat /data/telegram.log 2>/dev/null || echo "(nothing yet)" ;;
-down) docker rm -f $PC $CTRL >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; rm -rf "$ST"; echo removed ;;
+down) docker rm -f $PC $CTRL >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1
+      docker run --rm -v "$ST":/st $IMG rm -rf /st/pcetc /st/ctrl 2>/dev/null; rm -rf "$ST"; echo removed ;;
 *) sed -n 2,10p "$0" ;;
 esac

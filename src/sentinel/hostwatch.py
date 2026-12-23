@@ -274,6 +274,14 @@ def dropped():
     return found
 
 
+def lockdown_links():
+    """Enable/disable links of the services the database lockdown manages (lockdown.py): Detach disables them and
+    the admin-key unlock enables them again, so their links in /etc/systemd/system/*.wants/ come and go on purpose.
+    They are not watched (the lockdown reports its own actions to Telegram)."""
+    svcs = (config().get("isolation_agent", {}).get("lockdown") or {}).get("services", [])
+    return {s if "." in s else s + ".service" for s in svcs}
+
+
 def files():
     c = C()
     state_f = c.get("files_state", "/var/lib/sentinel/hostwatch-files.json")
@@ -281,10 +289,14 @@ def files():
     high = HIGH_FILES + c.get("extra_high_files", [])
     note = NOTICE_FILES + c.get("extra_notice_files", [])
 
+    skip = lockdown_links()
+
     def snap():
         out = {}
         for g, lvl in [(g, "high") for g in high] + [(g, "notice") for g in note]:
             for p in glob.glob(g):
+                if skip and ".wants/" in p and os.path.basename(p) in skip:
+                    continue  # toggled by the database lockdown on purpose
                 fp = fingerprint(p)
                 if fp:
                     out[p] = fp + [lvl]
@@ -296,6 +308,9 @@ def files():
     except (OSError, ValueError, KeyError):
         old = {"files": snap(), "users": users(), "drops": sorted(dropped())}
         L.info("file baseline created (%d files)", len(old["files"]))
+    if skip:  # a baseline saved before this exemption still lists the lockdown links: drop them, don't report them
+        old["files"] = {p: v for p, v in old["files"].items()
+                        if not (".wants/" in p and os.path.basename(p) in skip)}
     while True:
         cur = snap()
         changes = []

@@ -139,6 +139,21 @@ SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m 
 1. Type a **wrong** key first → `NOT unlocked: wrong admin key`; Telegram *⛔ Unlock refused*.
 2. Run it again with **your admin key** → `UNLOCKED: mariadb: running; pp-backend: running`; Telegram *🔓 Database unlocked*.
 
+**Lost or mistyped admin key? Set a new one on the PC itself** (as root; works while locked):
+```bash
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown set-key
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown unlock     # with the NEW key
+```
+- `set-key` asks the new key **twice** (hidden); if they differ or it is shorter than 12 characters, **nothing
+  changes**. Save the key in your password manager first.
+- It writes only the new key's hash into `/etc/sentinel/sentinel.json`; the lock stays as it is; the **old key stops
+  working at once**. No restart needed.
+- Telegram: *🔑 The admin key was changed on the PC*, and the file watcher on the PC reports *"file-change:
+  /etc/sentinel/sentinel.json changed"* with a Detach button: that was you, press **Keep connected**. If it was
+  not you, someone has root on the PC: press **Detach**.
+- Each wrong key makes the next try wait longer (3 s, 6 s … 60 s): normal.
+- Don't delete the lock files by hand: the agent puts the lock back within 5 s and reports a *LOCK BREACH*.
+
 **Laptop:**
 ```bash
 curl -s -H "Host: chain.middleware.internal" http://203.0.113.10/api/items        # items again, through the real chain
@@ -170,3 +185,5 @@ To test again later: `tvm 'sudo systemctl enable --now strongswan sentinel-isola
   *NOT rebooting* if a service did not stop in time (by design); else it could not reach the controller (`ping 172.31.3.1`).
 - **The VM stays powered off after the reboot:** `virsh -c qemu:///system start test-pc` (the lock holds).
 - **Unlock says "not locked":** it is already unlocked.
+- **Unlock keeps saying "wrong admin key" with the right key:** set a new one with `set-key` (step 10, *Lost or
+  mistyped admin key?*).

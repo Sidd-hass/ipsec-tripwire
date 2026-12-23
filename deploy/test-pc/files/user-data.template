@@ -11,4 +11,4 @@ users:
       - __SSH_PUBKEY__
 ssh_pwauth: false
 package_update: true
-packages: [mariadb-server, python3-pymysql, curl, nginx, strongswan-swanctl, charon-systemd]
+packages: [mariadb-server, python3-pymysql, curl, nginx, strongswan-swanctl, charon-systemd, fail2ban, suricata, python3-systemd]

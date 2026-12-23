@@ -287,11 +287,52 @@ def main():
         _drain()
         sys.exit(0 if ok else 1)
     elif cmd == "hash":   # make the stored hash for a new admin key (run on the admin's laptop)
-        key = getpass.getpass("new admin key: ") if sys.stdin.isatty() else sys.stdin.readline().strip()
-        print(make_hash(key))
+        print(make_hash(ask_new_key()))
+    elif cmd == "set-key":   # on the PC as root: replace the admin key (also when the old one is lost)
+        ok, msg = set_key(ask_new_key())
+        print(msg)
+        _drain()
+        sys.exit(0 if ok else 1)
     else:
-        print("usage: python3 -m sentinel.lockdown status | unlock | hash")
+        print("usage: python3 -m sentinel.lockdown status | unlock | hash | set-key")
         sys.exit(2)
+
+
+def ask_new_key():
+    """Ask a NEW admin key twice (hidden), so a typo can never become the key. Exits if they differ / too short."""
+    if sys.stdin.isatty():
+        a, b = getpass.getpass("new admin key: "), getpass.getpass("same key again: ")
+    else:
+        a = b = sys.stdin.readline().strip()
+    if a != b:
+        sys.exit("the two keys differ: nothing changed")
+    if len(a) < 12:
+        sys.exit("use at least 12 characters: nothing changed")
+    return a
+
+
+def set_key(key):
+    """Write the hash of a new admin key into this server's config (atomic, 600). Needs root. Works while locked:
+    the lock stays as it is; unlock with the new key afterwards. The old key stops working at once."""
+    from .common import CONFIG_PATH
+    if not enabled():
+        return False, "no lockdown configured on this server"
+    try:
+        with open(CONFIG_PATH) as f:
+            c = json.load(f)
+        c["isolation_agent"]["lockdown"]["admin_key_hash"] = make_hash(key)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(c, f, indent=1)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)
+    except (OSError, ValueError, KeyError) as e:
+        return False, f"NOT changed: {e}"
+    L.warning("ADMIN KEY CHANGED on this server (old key no longer works)")
+    tell("admin_key_changed", locked=bool(state().get("locked")))
+    return True, ("new admin key set (the old one no longer works). "
+                  + ("Now unlock with it: python3 -m sentinel.lockdown unlock" if state().get("locked") else
+                     "The database is not locked; the new key is for the next unlock."))
 
 
 def _drain(seconds=5):

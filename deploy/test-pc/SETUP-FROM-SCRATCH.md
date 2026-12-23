@@ -23,6 +23,10 @@ All files are in this folder, `~/sentinel/deploy/test-pc/`.
 | **strongswan** | the t3 IPsec tunnel to the proxy, UDP 443 | `files/zz-sentinel-port.conf`, `files/t3.conf.template` (`__T3_KEY__` = T3 key) | `/etc/strongswan.d/zz-sentinel-port.conf`, `/etc/swanctl/conf.d/t3.conf` |
 | **sentinel-isolation** | the Sentinel agent: on Detach deletes t3.conf, stops + locks MariaDB and pp-backend, reboots; unlock with the admin key | `files/sentinel-isolation.service`, code `../../src/sentinel/`, config made by `make_pc_config.py` from the real PC config + `files/lockdown.json` | `/etc/systemd/system/sentinel-isolation.service`, `/opt/sentinel/sentinel/`, `/etc/sentinel/sentinel.json` |
 
+| **fail2ban** | bans SSH attackers (`sshd`, aggressive) and repeat offenders on every port (`recidive`); the Sentinel agent puts the controller's network-wide bans in `recidive` | `files/jail.local` (the real PC's, + laptop never banned, SSH from the journal), `files/nginx-badbots-sentinel.conf` | `/etc/fail2ban/jail.local`, `/etc/fail2ban/filter.d/` |
+| **suricata** | network IDS on the VM's card, Emerging Threats Open rules; alerts in `/var/log/suricata/eve.json` | `files/suricata-setup.sh` (sets HOME_NET + card, downloads the rules) | `/etc/suricata/suricata.yaml`, `/var/lib/suricata/rules/` |
+| **sentinel-ids** | the Sentinel IDS agent: Suricata alerts, scan detector, host watch (logins, files, programs, outbound), heartbeat → controller | `files/sentinel-ids.service`, same `/etc/sentinel/sentinel.json` | `/etc/systemd/system/sentinel-ids.service` |
+
 VM creation: `files/user-data.template` (cloud-init: user, SSH key, packages).
 
 ### On the proxy (real UAT server)
@@ -143,12 +147,13 @@ install -m 644 sentinel-isolation.service /etc/systemd/system/ && systemctl daem
 ## C. Keys and config
 
 ### 10. Laptop: your admin key
-Choose an admin key (a long passphrase, keep it in your password manager). Make its hash (you type the key,
-hidden; only the hash is printed):
+Choose an admin key (a long passphrase, at least 12 characters, keep it in your password manager). Make its hash
+(you type the key twice, hidden; only the hash is printed):
 ```bash
 cd ~/sentinel && SENTINEL_CONFIG=/dev/null PYTHONPATH=src python3 -m sentinel.lockdown hash
 ```
-Copy the printed `pbkdf2_sha256$...` line.
+Copy the printed `pbkdf2_sha256$...` line. (Later, to change the key or if it is lost: `set-key` on the VM, see
+`RUN-THE-TEST.md` step 10.)
 
 ### 11. Laptop → VM: the Sentinel config (the real PC's + `files/lockdown.json` with your hash)
 ```bash
@@ -158,6 +163,24 @@ tvm 'sudo install -d -m 700 /etc/sentinel /var/lib/sentinel && sudo install -m 6
 ```
 
 ---
+
+### 12. VM: security services, the same as the real PC (fail2ban, Suricata, Sentinel IDS agent)
+**Needs the phone hotspot:** the office firewall (Sophos) re-signs HTTPS, so the rule download is refused there.
+On the VM as root, in `/tmp` (the files from step 4):
+```bash
+cd /tmp
+install -m 644 jail.local /etc/fail2ban/jail.local
+install -m 644 nginx-badbots-sentinel.conf /etc/fail2ban/filter.d/
+fail2ban-client -t && systemctl enable fail2ban && systemctl restart fail2ban
+fail2ban-client status                                   # Jail list: recidive, sshd
+bash suricata-setup.sh                                   # HOME_NET + card, ET Open rules, starts suricata
+grep "rules successfully loaded" /var/log/suricata/suricata.log | tail -1   # tens of thousands of rules
+install -m 644 sentinel-ids.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now sentinel-ids
+journalctl -u sentinel-ids -n 10 --no-pager -o cat       # "IDS agent running on node pc", host watch learning 900 s
+```
+Your SSH logins to the VM (key `sentinel_ed25519`, from the laptop 192.168.122.1) are admin logins, not alerts
+(`make_pc_config.py` adds them). The lock's own enable/disable of MariaDB and the API is not reported as a file
+change.
 
 ## D. Next: run the test
 The VM is ready. The proxy already runs the new controller + Telegram relay (installed 2026-12-23; their files are

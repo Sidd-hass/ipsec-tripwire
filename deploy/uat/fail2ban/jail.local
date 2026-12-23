@@ -5,7 +5,8 @@
 banaction = nftables-multiport
 banaction_allports = nftables-allports
 bantime  = 1h
-bantime.increment = true          # repeat offenders: 1h, 2h, 4h ... up to 1 week
+# repeat offenders: 1h, 2h, 4h ... up to 1 week
+bantime.increment = true
 bantime.maxtime = 1w
 findtime = 10m
 maxretry = 5
@@ -18,7 +19,8 @@ ignoreip = 127.0.0.1/8 ::1 172.31.0.0/16 192.0.2.11 192.0.2.12 192.0.2.13
 [sshd]
 enabled = true
 # backend = systemd               # uncomment on servers without /var/log/auth.log (the frontend); needs python3-systemd
-mode    = aggressive              # also failed key exchanges and pre-auth disconnects (scanners)
+# also failed key exchanges and pre-auth disconnects (scanners)
+mode    = aggressive
 maxretry = 4
 
 [recidive]                        # banned 3 times in a day -> banned on every port for a week

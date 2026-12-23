@@ -1,0 +1,15 @@
+# Sentinel IDS agent on the PC (test-pc): Suricata alerts, tunnel/core scan detector, host watch (logins, files,
+# processes, outbound). Same unit as on the real PC. Install: /etc/systemd/system/sentinel-ids.service
+[Unit]
+Description=Sentinel IDS agent (Suricata + tunnel scan detector)
+After=network-online.target sentinel-xfrm.service strongswan.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Environment=SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m sentinel.ids_agent
+Restart=always
+RestartSec=2
+User=root
+[Install]
+WantedBy=multi-user.target
