@@ -2,7 +2,8 @@
 
 A walk-through to show that the setup works. Each step says **where** to run it, **what** to type, and **what
 the audience should see**. It takes about 30 minutes. Steps 1–7 change nothing. Step 8 (Detach) really cuts
-dev2, and step 9 restores it.
+dev2, and step 9 restores it. Step 11 (the new database lockdown) runs **on the laptop only**, on the KVM VM `test-pc`
+that plays the PC: it is not on the real servers yet.
 
 ## Before the demo (10 minutes)
 - **Prerequisite:** Stage C is done, so the frontend's nginx points at `172.31.1.2:443` (the t1 tunnel).
@@ -13,6 +14,13 @@ dev2, and step 9 restores it.
 - On the frontend, check that `tcpdump` is installed (`command -v tcpdump`); if not, run `apt install -y tcpdump`.
 - On the laptop, run `cd ~/sentinel && bash deploy/uat/check_all.sh`. Everything should be active, and the
   tunnels should be up.
+- **For step 11 (optional):** on the laptop:
+  - start the VM if it is off: `virsh -c qemu:///system start test-pc`;
+  - start the controller and check everything: `cd ~/sentinel/deploy/test-pc && ./testpc.sh setup` (only the
+    first time, or after changing code) or just `./testpc.sh status`;
+  - expect `backend connected | db locked: False`, `t3 config: present`, `locked: false` and the backend API
+    answering with items;
+  - have **your admin key** ready in the password manager (made in `MANUAL-TEST.md` step 1.2). Never show it.
 
 ## The picture to show first
 ```
@@ -147,7 +155,8 @@ Which tunnel address a test touches decides what happens:
 cp /bin/sleep /tmp/xmrig && /tmp/xmrig 20; rm -f /tmp/xmrig
 ```
 **Telegram shows:** 🚨🚨 **INSIDE the Frontend: a crypto-miner is running**, often followed by **a program
-appeared in a temp folder**, each with **🔴 Detach backend / 📜 Show trail / ✅ Keep connected**.
+appeared in a temp folder**, each with **🔴 Detach backend / ✅ Keep connected**. (There is no Show trail
+button any more; `/trail <ip>` in the group still shows what an attacker IP did.)
 
 **Frontend.** The frontend scans the next server, the middleware (its t1 address):
 ```bash
@@ -229,6 +238,218 @@ bash deploy/uat/check_all.sh
 | Intruder inside the frontend → Telegram alert, human decides | 7 |
 | Attack moving deeper → dev2 cut automatically in milliseconds; the POS stays up | 8 |
 | Reconnecting needs the keys, not Telegram | 9 |
+| New: Detach also stops + locks MariaDB and reboots the PC; only the admin key unlocks (VM test) | 11 |
+
+## 11. New Detach flow: the database is stopped and locked (VM test)
+**Not on the real servers yet.** The KVM VM `test-pc` on the laptop plays the PC: MariaDB, a test backend API
+and the new Sentinel agent. The **real controller** runs on the laptop (Docker); `./testpc.sh detach` makes the
+same call as the Telegram Detach button. Only the last hop to Telegram is replaced: the messages go to a log
+(`./testpc.sh telegram`). The VM **really reboots**.
+
+What the new Detach does on the PC, in this order:
+1. deletes its tunnel config (t3), as today (on the VM a dummy `t3.conf`; on the real PC the real t3);
+2. stops the **backend first, then MariaDB** (clean shutdown: open writes finish or roll back, files closed);
+3. **locks** both: systemd refuses to start them (boot, `systemctl start`, auto-restart);
+4. waits until both have **really stopped**, then **reboots**. If one won't stop, it does **not** reboot (still
+   cut off and locked) and says so;
+5. after the reboot: still locked, no second reboot. Only the **admin key** unlocks.
+
+All on the **laptop**, in `~/sentinel/deploy/test-pc`. (Want to type every command yourself? Follow
+`deploy/test-pc/MANUAL-TEST.md` Part 2: same steps, by hand.)
+
+**a) Normal state.**
+```bash
+./testpc.sh status
+```
+**Shows:** `backend connected | db locked: False`, `t3 config: present`, MariaDB and backend `active/enabled`,
+the backend API answering with items from the database.
+
+**b) Optional: keep writing to the database during the cut** (proves no data is lost):
+```bash
+./testpc.sh ssh 'sudo mariadb ppdb -e "DROP TABLE IF EXISTS writes; CREATE TABLE writes (id INT PRIMARY KEY AUTO_INCREMENT, ts DATETIME(3))"; sudo rm -f /root/ok.txt; sudo nohup bash -c "while true; do mariadb ppdb -e \"INSERT INTO writes (ts) VALUES (NOW(3))\" 2>/dev/null && echo ok >> /root/ok.txt; done" >/dev/null 2>&1 &'
+```
+
+**c) Press Detach and watch the VM reboot.**
+```bash
+./testpc.sh detach
+while true; do ./testpc.sh ssh 'uptime -s' 2>/dev/null || echo "VM down (rebooting)"; sleep 3; done   # Ctrl-C when back
+./testpc.sh status; ./testpc.sh telegram
+```
+**Shows:**
+- the VM goes down a few seconds after Detach and is back in about 20 s, with a new `up since` time;
+- `backend ISOLATED | db locked: True`, `t3 config: DELETED`, `isolated: true`;
+- `locked: true`, MariaDB and backend `inactive/disabled`, the backend API gives **no answer**;
+- Telegram: **🔒 The main backend is now cut off**, listing for the PC *"closed the encrypted tunnel; stopping
+  the backend + MariaDB, locking them (admin key needed), then rebooting"*, then **🔒 Database LOCKED on the PC …
+  The server is rebooting.** (On the real servers this second message arrives after the restore: the PC's t3 is
+  already gone, so it is kept on the PC and delivered late.)
+
+**d) Try to start the database without the key** (as root on the VM):
+```bash
+./testpc.sh ssh 'sudo systemctl start mariadb; systemctl is-active mariadb; sudo journalctl -u mariadb -n 1 --no-pager'
+```
+**Shows:** `inactive` and *"skipped, unmet condition check ConditionPathExists=!/var/lib/sentinel/db-locked"*:
+systemd refuses. If someone deletes the lock rule and starts it anyway, Sentinel stops it again within 5 s and
+Telegram shows **🚫 Someone tried to start the locked database**.
+
+**e) Bring the tunnel back. The database stays locked.**
+```bash
+./testpc.sh restore; sleep 5; ./testpc.sh status
+```
+**Shows:** `backend connected | db locked: True`, `isolated: false` but still `locked: true` and no backend
+answer. Telegram: **🔓 The main backend is connected again … 🔒 The PC's database is still LOCKED. Unlock it with
+the admin key: `./sentinel unlock-db`**. Point out: **restoring the network does not open the database**: that is
+a separate step.
+
+**f) Wrong key, then the admin key.**
+```bash
+./testpc.sh unlock        # type anything wrong
+./testpc.sh unlock        # type YOUR admin key (hidden)
+```
+**Shows:**
+- wrong key: `NOT unlocked: wrong admin key` (it takes a few seconds: guessing is slowed down), Telegram
+  **⛔ Unlock refused**;
+- admin key: `UNLOCKED: mariadb: running; pp-backend: running`, Telegram **🔓 Database unlocked**;
+- `./testpc.sh status`: `db locked: False` and the backend API answers again.
+
+On the real servers (once installed) the same unlock is `./sentinel unlock-db` on the laptop: it asks for the
+admin key hidden, sends it over SSH to the PC, and `./sentinel db-status` shows the lock.
+
+**g) If you did b): no data was lost.**
+```bash
+./testpc.sh ssh 'echo "client OK: $(sudo sh -c "wc -l < /root/ok.txt")  rows: $(sudo mariadb -N ppdb -e "SELECT COUNT(*) FROM writes")"; sudo mariadb ppdb -e "CHECK TABLE writes" | tail -1'
+```
+**Shows:** `rows` is **equal to** `client OK` (or 1 more: a write can be saved at the very moment the client is
+stopped, before it notes it) and the table check says `OK`. What matters: `rows` is **never lower**, so no write
+that was confirmed is ever lost (tested in the Docker run: 465 = 465, no crash recovery needed).
+
+After the demo: the VM is back to normal and can stay. `./testpc.sh stop` stops the laptop controller;
+`virsh -c qemu:///system shutdown test-pc` shuts the VM down.
+
+Point out:
+- the reboot never happens in the middle of a write: the database is stopped cleanly first, and the PC only
+  reboots once it has really stopped;
+- the lock held even when the VM was hard powered off (tested);
+- not encryption: someone who already has root could remove the lock by hand, but Sentinel puts it back and
+  reports it, and the admin key is the only proper way to unlock.
+
+No VM? The Docker copy still works the same way: `cd ~/sentinel/deploy/pc-sim && ./sim.sh up`, then the same
+commands with `./sim.sh` (its "reboot" is the container restarting).
+
+## 12. The same flow on the REAL chain, the VM as the PC (tested 2026-12-23)
+The real **frontend → middleware → proxy** chain sends dev2 to the VM `test-pc` on the laptop (it takes the real
+PC's place on t3, as `backend.t3` with the T3 key). The **real Telegram Detach button** gives the order. Full
+guide, every command: `deploy/test-pc/RUN-THE-TEST.md`. The real PC stays cut and untouched (`SKIP_PC=1`).
+
+**Needs:** the laptop on the **phone hotspot**: the office network blocks outgoing UDP 443 (the tunnel port).
+In each laptop terminal first:
+```bash
+cd ~/sentinel
+VMIP=$(virsh -c qemu:///system domifaddr test-pc | grep -oE '192\.168\.122\.[0-9]+')
+tvm() { ssh -i ~/.ssh/sentinel_ed25519 sentinel-admin@"$VMIP" "$@"; }
+```
+
+**a) Connect the VM to the chain** (from a cut state):
+```bash
+SKIP_PC=1 ./sentinel restore        # T2 + T3 keys; "3/4 PC: SKIPPED"
+tvm 'sudo swanctl --load-all; sudo swanctl --initiate --child t3-child; ping -c 2 172.31.3.1'
+curl -s -H "Host: chain.middleware.internal" http://203.0.113.10/api/items      # the VM's items through the real chain
+```
+
+**b) Press 🔴 Detach backend in Telegram.** What happens:
+1. the controller (proxy) orders the cut; the middleware deletes t2;
+2. the VM asks the controller every 0.5 s through t3 and gets the order **before** the proxy closes t3 (the
+   controller waits up to 3 s for the PC's answer);
+3. the VM deletes t3.conf, stops the **API, then MariaDB** (clean shutdown), locks both, waits until they have
+   really stopped, then **reboots after 5 s**;
+4. the proxy deletes its t2/t3. dev1 (the site) keeps working.
+
+Tested: **locked in 1.4 s**, MariaDB *"Shutdown complete"* before the reboot, back up in ~4 s, **671 writes
+confirmed = 671 rows**, table OK, no crash recovery.
+
+**c) After the reboot: check that everything is down** (on the VM: `tvm`, then `sudo -i`):
+```bash
+uptime                                       # booted a minute ago
+systemctl is-active mariadb pp-backend       # inactive inactive
+systemctl is-enabled mariadb pp-backend      # disabled disabled
+curl -s -m 3 http://127.0.0.1:8000/api/items || echo "API: no answer"
+mariadb -e "select 1" || echo "DB: not running"
+ls /etc/swanctl/conf.d/                      # empty: t3 deleted
+systemctl start mariadb; systemctl is-active mariadb      # inactive: systemd refuses
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown status
+```
+
+**d) Bring everything back: tunnels first, then the application.**
+Laptop: `SKIP_PC=1 ./sentinel restore` (T2 + T3 keys). VM, as root, **one line at a time** (a pasted block after
+`sudo -i` is swallowed):
+```bash
+read -rsp "T3 key: " K; echo
+sed "s/__T3_KEY__/$K/" /root/t3.conf.template > /etc/swanctl/conf.d/t3.conf; unset K; chmod 600 /etc/swanctl/conf.d/t3.conf
+swanctl --load-all && swanctl --initiate --child t3-child && ping -c 2 172.31.3.1
+```
+Telegram: *connected again … database still LOCKED*; dev2 gives **502** (the VM answers, its API is locked). Then
+the admin key, on the VM as root:
+```bash
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown unlock
+```
+→ `UNLOCKED: mariadb: running; pp-backend: running`; dev2 returns items again; Telegram *🔓 Database unlocked*.
+
+**e) When finished: give t3 back to the real PC** (works from the office line too):
+```bash
+tvm 'sudo swanctl --terminate --ike t3 --force; sudo rm -f /etc/swanctl/conf.d/t3.conf; sudo systemctl disable --now sentinel-isolation strongswan'
+./sentinel restore                  # normal restore: ends "OK: dev2 answers 200 through t2 + t3"
+```
+
+## 13. Questions people ask about the lock and the admin key
+**Who keeps the backend and DB down after the reboot?** The PC itself, with three locks that need no network and
+survive every reboot:
+
+| Lock | Where | What it does |
+|---|---|---|
+| flag file | `/var/lib/sentinel/db-locked` | its existence means "locked" |
+| systemd rule | `/etc/systemd/system/mariadb.service.d/zz-sentinel-lock.conf` (same for `pp-backend`) | *start only if the flag does not exist*: skipped at boot, manual start refused |
+| watchdog | the `sentinel-isolation` agent, every 5 s | anything started anyway is stopped again; Telegram *🚫 Someone tried to start the locked database* |
+
+The services are also **disabled**. The controller only gives the order: it, Telegram, `./sentinel restore` and a
+reboot can **not** unlock.
+
+**Where is the admin key checked?** On the PC, by `lockdown.py`. The key itself is stored **nowhere**; the PC keeps
+only a one-way hash (PBKDF2-SHA256, 300 000 rounds) in `/etc/sentinel/sentinel.json`
+(`isolation_agent.lockdown.admin_key_hash`). The typed key is hashed and compared. Wrong key: refused, Telegram
+*⛔ Unlock refused*, each next try waits longer (3 s, 6 s … 60 s). Right key: flag and rules removed, services
+re-enabled, **MariaDB then the API** started and health-checked.
+
+**Does the database have its own credentials?** Yes, unchanged by the lock: MariaDB root (no password on Ubuntu:
+only the Linux root user, `sudo mariadb`) and the app user the API logs in with. The admin key never logs in to
+the database: it only decides whether MariaDB and the API **may run**. (On the test VM the app user is
+`ppapp`/`ppapp`; the real backend has its own strong password.)
+
+**Is the admin key one-time?** No. You choose it once (`python3 -m sentinel.lockdown hash` prints its hash for the
+config) and it works for every unlock. You can change it at any time (below); the old key then stops working.
+One key today; a second (e.g. a sealed backup) is a small change if wanted.
+
+**What if it is lost?** It can't be recovered (only the hash exists), but **root on the PC can set a new key**, even
+while locked. Laptop: `SENTINEL_CONFIG=/dev/null PYTHONPATH=src python3 -m sentinel.lockdown hash` (new key →
+hash). On the PC as root:
+```bash
+python3 - <<'PYEOF'
+import json, getpass
+p = "/etc/sentinel/sentinel.json"; c = json.load(open(p))
+h = getpass.getpass("NEW admin key HASH: ").strip(); assert h.startswith("pbkdf2_sha256$")
+c["isolation_agent"]["lockdown"]["admin_key_hash"] = h
+json.dump(c, open(p, "w"), indent=1)
+print("new admin key hash set")
+PYEOF
+systemctl restart sentinel-isolation
+SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel python3 -m sentinel.lockdown unlock    # NEW key
+```
+Don't delete the lock files by hand: the agent remembers the lock (`/var/lib/sentinel/db-lock.json`), puts it back
+within 5 s and reports a *LOCK BREACH*.
+
+**How safe is it?** Not encryption (by choice). It stops: the services coming back by themselves, starts by
+mistake, an attacker **without root**, and anyone with only Telegram, the controller or the tunnels. It does not
+stop someone with **root on the PC** (they can set a new key or read the files); *"a lost key = data unreadable"*
+would need disk or database encryption. Keep the key in the password manager plus one sealed backup copy.
 
 ## If something goes wrong
 - **Step 3: no packets.** Reload the page during the 15 seconds, or raise `timeout` to 30.
@@ -236,6 +457,22 @@ bash deploy/uat/check_all.sh
   `journalctl -u sentinel-ids -n 30 | grep -E "ALERT|ERROR"`. Run the scan loop again with more ports (`seq 1 80`).
 - **Step 7 alerts arrive but one is missing.** Inside alerts are reported once per program. Run the test again with
   a new name, e.g. `/tmp/xmrig2`.
+- **Step 11: `./testpc.sh` says "controller: not running".** Run `./testpc.sh setup` (starts it). Check Docker
+  works without sudo (`docker ps`).
+- **Step 11: the VM can't be reached.** `virsh -c qemu:///system domstate test-pc`; if `shut off`, start it with
+  `virsh -c qemu:///system start test-pc`. The lock survives a power-off.
+- **Step 11: Detach does nothing on the VM.** `./testpc.sh ssh 'sudo journalctl -u sentinel-isolation -n 20'`. The
+  VM must reach the controller: `./testpc.sh ssh 'curl -s -o /dev/null -w "%{http_code}\n" -X POST
+  http://192.168.122.1:9000/api/pull'` → `401` means reachable.
+- **Step 11: the VM stays off after Detach.** Only happens on the first reboot after creating the VM (a
+  virt-install setting): start it with `virsh -c qemu:///system start test-pc`; later reboots restart normally.
+- **Step 11: the log says *NOT rebooted*.** A service did not stop in time; see the journal command above. It is
+  still cut off and locked.
+- **Step 11: unlock says "the database is not locked".** It was already unlocked; run `./testpc.sh status`.
+- **Step 12: the VM t3 stays at "retransmit ... of request".** The office network drops outgoing UDP 443: put the
+  laptop on the phone hotspot (the VM retries by itself).
+- **Step 12: the VM rebooted right after connecting t3.** It connected while the kill switch was still cut and
+  obeyed it: run `SKIP_PC=1 ./sentinel restore`, then t3, then unlock.
 - **Step 9: t2 or t3 not up.** Run `restore_all.sh` again. It's safe to repeat.
 - **The POS breaks at any point.** On the frontend, run
   `cp /root/app-pos.conf.before-t1 /etc/nginx/conf.d/app-pos.conf && systemctl reload nginx`. This goes back to

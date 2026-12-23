@@ -43,8 +43,11 @@ _spool_lock = threading.Lock()
 _down_until = 0.0
 
 
+SPOOL_FILE = None           # a process may set its own file (the isolation agent does: two writers, one file each)
+
+
 def _spool_file():
-    return config().get("ids", {}).get("spool_file", "/var/lib/sentinel/alert-spool.jsonl")
+    return SPOOL_FILE or config().get("ids", {}).get("spool_file", "/var/lib/sentinel/alert-spool.jsonl")
 
 
 def _spool(path, a):

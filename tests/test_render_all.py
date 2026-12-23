@@ -24,6 +24,7 @@ msgs += [dict(kind="ip_banned", ts=now, src="203.0.113.5", sensor="frontend", da
          dict(kind="isolation_failed", ts=now, layers={"proxy": {"ok": False}}),
          dict(kind="incident_resolved", ts=now, incident="ab12cd34", note="n"),
          dict(kind="backend_reattached", ts=now, detached_for_s=75),
+         dict(kind="backend_reattached", ts=now, detached_for_s=75, db_locked=True),
          dict(kind="tunnel_down", ts=now), dict(kind="tunnel_restored", ts=now, down_for_s=30),
          dict(kind="mode_changed", ts=now, mode="manual"), dict(kind="release_partial", ts=now),
          dict(kind="sensor_down", ts=now, node="pc", sensor="agent", silent_for_s=180),
@@ -31,6 +32,12 @@ msgs += [dict(kind="ip_banned", ts=now, src="203.0.113.5", sensor="frontend", da
          dict(kind="sensor_back", ts=now, node="pc", sensor="suricata", down_for_s=65),
          dict(kind="ssh_login", ts=now, node="pc", user="root", src="203.0.113.5", how="admin key"),
          dict(kind="config_changed", ts=now, node="frontend", path="/etc/nginx/x.conf", change="changed"),
+         dict(kind="db_locked", ts=now, node="pc", services=["mariadb", "pp-backend"], rebooting=True, clean=True),
+         dict(kind="db_locked", ts=now, node="pc", services=["mariadb"], rebooting=False, clean=False),
+         dict(kind="db_start_blocked", ts=now, node="pc", services=["mariadb (was active/disabled)"]),
+         dict(kind="db_unlock_refused", ts=now, node="pc", failed=2),
+         dict(kind="db_unlocked", ts=now, node="pc", steps=["mariadb: running"], healthy=True, locked_for_s=4000),
+         dict(kind="db_unlocked", ts=now, node="pc", steps=["pp-backend: NOT healthy"], healthy=False),
          dict(kind="something_new", ts=now)]
 bad = 0
 for m in msgs:

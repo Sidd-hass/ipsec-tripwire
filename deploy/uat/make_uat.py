@@ -31,6 +31,11 @@ ADMIN_PUBKEYS = ["~/.ssh/uat_ed25519.pub"]  # read on this laptop at build time;
 # the admin laptop's three public addresses (multi-WAN office line, 2026-12-21). Never auto-banned; a password login
 # from them is a notice, not an incident. Admin addresses only: never a server's address.
 ADMIN_IPS = ["192.0.2.11", "192.0.2.12", "192.0.2.13"]
+# addresses that must NEVER be auto-banned, whatever an alert says: the servers' own DNS resolvers (their replies can
+# look like a scan) and Frappe Cloud (dev1 / dev2 behind it). Banning any of them breaks the site.
+SAFE_IPS = ["8.8.8.8", "8.8.4.4", "1.1.1.1",          # frontend / middleware / PC resolvers
+            "192.0.2.53", "192.0.2.54",        # proxy resolvers (its hosting provider)
+            "192.0.2.70"]                          # Frappe Cloud (app-dev1 / app-dev2)
 KNOWN_OUT = {
     "frontend": ["/usr/sbin/nginx|172.31.1.2|443"],                                  # site -> middleware (t1)
     "middleware": ["/usr/sbin/nginx|public|443",                                     # dev1 (Frappe Cloud)
@@ -134,7 +139,7 @@ def config(node, S):
                    "auto_ban": True, "ban_min_severity": "high", "ban_seconds": 7 * 86400,
                    "ban_nodes": ["frontend", "middleware", "proxy", "pc"], "ban_confirm_seconds": 8,
                    # admin / office IPs only. No server IPs here: no server may hold another server's public IP.
-                   "never_ban": ADMIN_IPS,
+                   "never_ban": ADMIN_IPS + SAFE_IPS,
                    # every agent reports every 30 s; silence or a stopped Suricata / fail2ban -> Telegram
                    # case 3, cut automatically even in manual mode (the attack is moving deeper):
                    #  * the proxy or the PC sees a scan / probe coming out of a tunnel (middleware -> proxy,

@@ -8,11 +8,14 @@ Layers, applied fastest-first:
   4. ipsec    - strongSwan: DELETE the tunnel config (no copy kept), unload conn + key, terminate the SAs.
                 Release does not bring it back: the admin restores it with deploy/lab.sh tunnel-restore.
   5. link     - (hypervisor role) virsh domif-setlink <vm> <mac> down
+  6. lockdown - (PC) stop + mask the backend API and MariaDB, lock them, reboot (see lockdown.py). They stay
+                stopped after the reboot and after a release, until the admin key unlocks them.
 State is persisted so the node stays isolated across agent restarts / reboots (fail closed).
 Tunnel keeper (initiator side): while NOT isolated, checks the IPsec tunnel every 10 s and restarts it if it
 dropped (e.g. a failed rekey), and reports down/restored to the controller -> Telegram."""
 import json, os, subprocess, threading, time
 from .common import JSONHandler, config, log, post_signed, serve
+from . import lockdown
 
 L = log("isolation")
 lock = threading.Lock()
@@ -100,7 +103,7 @@ def tunnels(only_cut=False):
     return [t for t in v if t.get("cut", True) or not only_cut]
 
 
-def isolate():
+def isolate(startup=False):
     c, steps = cfg(), {}
     t0 = time.time()
     r = app_switch("isolate")
@@ -136,6 +139,9 @@ def isolate():
         steps[f"link:{vm}:{mac}"] = run(["virsh", "-c", "qemu:///system", "domif-setlink", vm, mac, "down"])
     ms = int((time.time() - t0) * 1000)
     save_state({"isolated": True, "since": time.time()})
+    if lockdown.enabled():
+        # after the cut is saved: a reboot now comes back isolated AND locked. At startup: enforce, never reboot.
+        steps["lockdown"] = lockdown.lock("detach", reboot=not startup)
     L.warning("ISOLATED in %d ms: %s", ms, steps)
     return {"isolated": True, "ms": ms, "steps": steps}
 
@@ -173,6 +179,8 @@ def release():
     r = app_switch("release")
     if r:
         steps["app"] = r
+    if lockdown.enabled() and lockdown.state().get("locked"):
+        steps["lockdown"] = (True, "database stays LOCKED: unlock it with the admin key")
     save_state({"isolated": False, "since": time.time()})
     L.warning("RELEASED: %s", steps)
     return {"isolated": False, "steps": steps}
@@ -247,8 +255,11 @@ def puller(every):
             if want and not have:
                 L.warning("controller orders a cut: deleting this server's tunnel config")
                 try:
-                    post_signed(url, {"node": node, "ack": True, "steps": {"ipsec": "deleting " + ", ".join(
-                        t["name"] for t in tunnels(only_cut=True))}}, timeout=1)
+                    steps = {"ipsec": "deleting " + ", ".join(t["name"] for t in tunnels(only_cut=True))}
+                    if lockdown.enabled():
+                        steps["lockdown"] = "stopping + locking " + ", ".join(lockdown.cfg()["services"]) + \
+                                            (", then rebooting" if lockdown.cfg().get("reboot", True) else "")
+                    post_signed(url, {"node": node, "ack": True, "steps": steps}, timeout=1)
                 except Exception as e:
                     L.error("could not acknowledge (cutting anyway): %s", e)
                 with lock:
@@ -282,7 +293,12 @@ def main():
     c = cfg()
     if load_state().get("isolated"):
         L.warning("state says ISOLATED - re-applying kill switch at startup (fail closed)")
-        isolate()
+        isolate(startup=True)
+    if lockdown.enabled():
+        lockdown.enforce()  # locked before the reboot: make sure nothing started them during boot
+        threading.Thread(target=lockdown.watchdog, daemon=True).start()
+        L.info("database lockdown armed for %s (%s)", ", ".join(lockdown.cfg()["services"]),
+               "LOCKED" if lockdown.state().get("locked") else "unlocked")
     if not config().get("dry_run"):
         for t in tunnels():
             if t.get("initiate"):

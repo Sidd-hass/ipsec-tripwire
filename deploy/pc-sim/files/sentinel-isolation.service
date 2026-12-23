@@ -1,0 +1,12 @@
+[Unit]
+Description=Sentinel kill-switch agent (test PC)
+After=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Environment=SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m sentinel.isolation_agent
+Restart=always
+RestartSec=2
+User=root
+[Install]
+WantedBy=multi-user.target

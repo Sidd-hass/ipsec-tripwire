@@ -1,0 +1,10 @@
+[Unit]
+Description=Test backend API (reads MariaDB)
+After=mariadb.service
+Wants=mariadb.service
+[Service]
+ExecStart=/usr/bin/python3 /opt/pp-backend/app.py
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+#cloud-config
+# First-boot setup of the test-pc VM (cloud-init). __SSH_PUBKEY__ = your ~/.ssh/sentinel_ed25519.pub
+# Make it: sed "s|__SSH_PUBKEY__|$(cat ~/.ssh/sentinel_ed25519.pub)|" files/user-data.template > .state/user-data
+hostname: test-pc
+users:
+  - name: sentinel-admin
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - __SSH_PUBKEY__
+ssh_pwauth: false
+package_update: true
+packages: [mariadb-server, python3-pymysql, curl, nginx, strongswan-swanctl, charon-systemd]

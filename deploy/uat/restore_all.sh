@@ -53,10 +53,18 @@ T3_KEY=$T3
 $(cat "$R/proxy-tunnels.sh")
 swanctl --list-sas 2>/dev/null | grep ESTABLISHED || true"
 
+if [ -n "${SKIP_PC:-}" ]; then
+    # SKIP_PC=1: the real PC stays cut (its t3.conf stays deleted, so it cannot dial). Used when the test VM
+    # (deploy/test-pc) plays the PC: bring the VM's t3 up now, then the check below reaches the VM.
+    echo "== 3/4 PC: SKIPPED (SKIP_PC=1): the real PC stays cut. Bring the test VM's t3 up now."
+    unset T2 T3
+    sleep 25
+else
 echo "== 3/4 PC: t3 (dials the proxy)"
 run "$PC" "T3_KEY=$T3
 $(cat "$R/pc-tunnels.sh")"
 unset T2 T3
+fi
 
 echo "== 4/4 dev2 through the chain (frontend -> middleware -> t2 proxy -> t3 PC)"
 # The plain /api ping goes to dev1, which never stops during a cut: it proves nothing about t2/t3.

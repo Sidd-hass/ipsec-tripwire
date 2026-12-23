@@ -1,0 +1,16 @@
+# t3 tunnel card on the PC: the same as the real PC's, except __DEV__ (the VM's network card, e.g. enp1s0).
+# Install: sed "s/__DEV__/$DEV/" sentinel-xfrm.service > /etc/systemd/system/sentinel-xfrm.service
+[Unit]
+Description=Sentinel tunnel cards (test-pc)
+After=network-online.target
+Wants=network-online.target
+Before=strongswan.service nginx.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/sbin/ip link del ipsec-t3
+ExecStart=/sbin/ip link add ipsec-t3 type xfrm dev __DEV__ if_id 3
+ExecStart=/sbin/ip addr add 172.31.3.2 peer 172.31.3.1/32 dev ipsec-t3
+ExecStart=/sbin/ip link set ipsec-t3 mtu 1400 up
+[Install]
+WantedBy=multi-user.target

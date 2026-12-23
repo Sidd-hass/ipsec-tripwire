@@ -60,6 +60,7 @@ STEP = {  # (server, step) -> what the kill switch did
                  "_": "firewall now blocks the path to the main backend"},
     "sockets": "dropped every open connection",
     "link": "unplugged the main backend's network cable (virtual)",
+    "lockdown": "stopping the backend + MariaDB, locking them (admin key needed), then rebooting",
 }
 
 
@@ -178,10 +179,8 @@ def is_ip(src):
 
 
 def detach_buttons(incident="", src=""):
-    rows = [[btn("🔴 Detach backend", "d", incident)]]
-    second = [btn("📜 Show trail", "t", src)] if is_ip(src) else []
-    rows.append(second + [btn("✅ Keep connected", "k", incident)])
-    return rows
+    # no "Show trail" button on any alert (removed 2026-12-22): /trail <ip> in the group still works
+    return [[btn("🔴 Detach backend", "d", incident)], [btn("✅ Keep connected", "k", incident)]]
 
 
 def buttons_for(m):
@@ -189,8 +188,6 @@ def buttons_for(m):
     if m["kind"] in ("incident_opened", "new_attacker", "detection") and not m.get("backend_isolated") \
             and not m.get("auto_cut"):
         return detach_buttons(m.get("incident", ""), m.get("src", ""))
-    if m["kind"] in ("incident_opened", "new_attacker") and is_ip(m.get("src")):
-        return [[btn("📜 Show trail", "t", m["src"])]]
     return None
 
 
@@ -259,6 +256,26 @@ def render_main(m):
     if k == "ssh_login":
         return (f"🔑 Login on the {esc(server(m.get('node', '?')))}: <b>{esc(m.get('user'))}</b> from "
                 f"<code>{esc(m.get('src'))}</code> ({esc(m.get('how'))}).")
+    if k == "db_locked":
+        return (f"🔒 <b>Database LOCKED on the {esc(server(m.get('node', '?')))}</b>: "
+                f"{esc(', '.join(m.get('services', [])))} stopped and locked."
+                + ("\n🔄 The server is <b>rebooting</b>. They stay stopped until unlocked with the admin key."
+                   if m.get("rebooting") else
+                   "\n⚠️ A service did not stop cleanly, so the server was <b>NOT rebooted</b> (it is still cut off and "
+                   "locked). Check it." if m.get("clean") is False else
+                   "\nThey stay stopped until unlocked with the admin key."))
+    if k == "db_start_blocked":
+        return (f"🚫 <b>Someone tried to start the locked database</b> on the {esc(server(m.get('node', '?')))} "
+                f"without the admin key: {esc(', '.join(m.get('services', [])))}. Stopped and locked again.\n"
+                "If this wasn't you, someone has root on that server.")
+    if k == "db_unlock_refused":
+        return (f"⛔ <b>Unlock refused</b> on the {esc(server(m.get('node', '?')))}: wrong admin key "
+                f"({m.get('failed', 1)} in a row). The database stays locked.")
+    if k == "db_unlocked":
+        d = m.get("locked_for_s") or 0
+        head = "🔓 <b>Database unlocked</b>" if m.get("healthy") else "⚠️ <b>Database unlocked but NOT healthy</b>"
+        return (f"{head} on the {esc(server(m.get('node', '?')))} with the admin key "
+                f"(locked for {d // 3600} h {d % 3600 // 60} min).\n" + esc("; ".join(m.get("steps", []))))
     if k == "config_changed":
         return (f"📝 Config file {esc(m.get('change'))} on the {esc(server(m.get('node', '?')))}: "
                 f"<code>{esc(m.get('path'))}</code>\nIf this wasn't you or your team, treat it as an intrusion.")
@@ -328,7 +345,9 @@ def render_main(m):
         d = m.get("detached_for_s")
         return ("🔓 <b>The main backend is connected again</b>" +
                 (f" after being cut off for {d // 60} min {d % 60} s." if d is not None else ".") +
-                "\nEverything is back to normal.")
+                ("\n🔒 The PC's <b>database is still LOCKED</b> (MariaDB + backend stopped). Unlock it with the "
+                 "admin key: <code>./sentinel unlock-db</code>" if m.get("db_locked") else
+                 "\nEverything is back to normal."))
     if k == "tunnel_down":
         return ("⚠️ <b>The encrypted tunnel to the main backend dropped</b> (no attack: this is a network fault).\n"
                 "Users can't reach the main backend right now. Restarting it automatically…")

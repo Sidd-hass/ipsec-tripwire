@@ -1,0 +1,15 @@
+# Sentinel kill-switch agent on the PC (test-pc). Pulls "should I cut?" from the controller through t3 and, on a
+# cut: deletes t3.conf, stops + locks MariaDB and the backend, reboots. Install: /etc/systemd/system/
+[Unit]
+Description=Sentinel kill-switch agent (test PC)
+After=network-online.target sentinel-xfrm.service strongswan.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Environment=SENTINEL_CONFIG=/etc/sentinel/sentinel.json PYTHONPATH=/opt/sentinel PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m sentinel.isolation_agent
+Restart=always
+RestartSec=2
+User=root
+[Install]
+WantedBy=multi-user.target

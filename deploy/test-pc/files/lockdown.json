@@ -1,0 +1,10 @@
+{
+ "_comment": "Lockdown part of the PC's Sentinel config (isolation_agent.lockdown). make_pc_config.py adds it to the real PC config with your admin key's hash. services = start order (stopped in reverse).",
+ "services": ["mariadb", "pp-backend"],
+ "reboot": true,
+ "reboot_delay": 5,
+ "stop_timeout": 300,
+ "admin_key_hash": "__ADMIN_KEY_HASH__",
+ "checks": {"mariadb": "mariadb-admin ping --silent",
+            "pp-backend": "curl -sf http://127.0.0.1:8000/api/health"}
+}

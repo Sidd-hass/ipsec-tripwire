@@ -7,6 +7,9 @@
 #   ./sentinel check                     full read-only report of every server, saved to build/uat/   (check_all.sh)
 #   ./sentinel investigate <id> <ip>     read-only forensics of one incident, saved to build/uat/      (investigate_incident.sh)
 #   ./sentinel restore                   reconnect t2 + t3 after a Detach (asks the T2/T3 keys)        (restore_all.sh)
+#   SKIP_PC=1 ./sentinel restore         the same, but leave the real PC cut (test VM plays the PC)
+#   ./sentinel db-status                 is the PC's database locked? (MariaDB + backend after a Detach)      (read-only)
+#   ./sentinel unlock-db                 unlock the PC's database with the ADMIN KEY (asked hidden; restore the tunnels first)
 #   ./sentinel ban-alerts                ban every outside IP seen in the controller's alerts, on all 4 servers (fail2ban recidive, 1 week)
 #   ./sentinel ssh <frontend|middleware|proxy|pc>
 #
@@ -77,9 +80,9 @@ status() {
   need_key
   echo "${B}SENTINEL UAT${N}  $(date -u '+%F %H:%M UTC')"
   local st; st=$(api GET /api/state)
-  python3 - "$st" <<'PY'
+  python3 - <(printf '%s' "$st") <<'PY'
 import sys, json, time
-try: s = json.loads(sys.argv[1])
+try: s = json.load(open(sys.argv[1]))
 except Exception: print("  controller: NOT ANSWERING"); sys.exit()
 iso = s.get("isolated")
 print("Kill switch : " + ("\033[31mCUT (dev2 chain detached)\033[0m - run ./sentinel restore when cleaned up" if iso else "connected (not cut)") + f"   | mode {s.get('mode')}")
@@ -105,9 +108,9 @@ PY
   [ "$(curl -s -m 4 -o /dev/null -w '%{http_code}' http://203.0.113.20/ 2>/dev/null)" = 000 ] \
     && printf "  %-30s %s\n" "middleware public port 80" "closed" || printf "  %-30s ${Y}%s${N}\n" "middleware public port 80" "still OPEN (Stage D)"
   echo "Last events"
-  python3 - "$st" <<'PY'
+  python3 - <(printf '%s' "$st") <<'PY'
 import sys, json, time
-try: s = json.loads(sys.argv[1])
+try: s = json.load(open(sys.argv[1]))
 except Exception: sys.exit()
 for e in s.get("events", [])[-5:]:
     x = e.get("kind") or e.get("reason") or e.get("note") or e.get("incident") or ""
@@ -173,6 +176,17 @@ case "${1:-status}" in
   investigate) shift; exec bash deploy/uat/investigate_incident.sh "$@" ;;
   restore) exec bash deploy/uat/restore_all.sh ;;
   ban-alerts) ban_alerts ;;
+  db-status)
+    need_key
+    sshq pc 'cd /opt/sentinel && SENTINEL_CONFIG=/etc/sentinel/sentinel.json python3 -m sentinel.lockdown status' ;;
+  unlock-db)
+    # The admin key is typed hidden here and sent over the SSH connection's stdin (never on a command line, never
+    # stored). The PC checks it against its stored hash; only then MariaDB and the backend are started again.
+    need_key
+    read -rsp "Admin key (hidden): " KEY; echo
+    [ -n "$KEY" ] || { echo "no key entered"; exit 1; }
+    printf '%s\n' "$KEY" | sshq pc 'cd /opt/sentinel && SENTINEL_CONFIG=/etc/sentinel/sentinel.json python3 -m sentinel.lockdown unlock 2>/dev/null'
+    rc=$?; unset KEY; exit $rc ;;
   ssh) [ -n "${2:-}" ] && exec ssh "uat-$2" || echo "usage: ./sentinel ssh <frontend|middleware|proxy|pc>" ;;
-  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

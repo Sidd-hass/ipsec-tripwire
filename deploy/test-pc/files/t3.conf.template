@@ -1,0 +1,45 @@
+# t3 tunnel, PC side (test-pc). The same as the real PC's t3.conf except: no local_addrs (the VM is behind NAT).
+# The proxy recognises the PC by id backend.t3 + the T3 key; it accepts it from any address.
+# Install (type the key, hidden):
+#   read -rsp "T3 key: " K; echo; sed "s/__T3_KEY__/$K/" t3.conf.template > /etc/swanctl/conf.d/t3.conf; unset K
+#   chmod 600 /etc/swanctl/conf.d/t3.conf
+# Sentinel DELETES this file at Detach; restore = install it again.
+connections {
+  t3 {
+    version = 2
+    remote_addrs = 198.51.100.30
+    remote_port = 443
+    local_port = 443
+    keyingtries = 0
+    encap = yes
+    proposals = aes256gcm16-prfsha384-ecp384
+    dpd_delay = 30s
+    local {
+      auth = psk
+      id = backend.t3
+    }
+    remote {
+      auth = psk
+      id = proxy.t3
+    }
+    children {
+      t3-child {
+        local_ts = 172.31.3.2/32
+        remote_ts = 172.31.3.1/32
+        if_id_in = 3
+        if_id_out = 3
+        esp_proposals = aes256gcm16-ecp384
+        start_action = start
+        dpd_action = restart
+        close_action = start
+      }
+    }
+  }
+}
+secrets {
+  ike-t3 {
+    id-a = backend.t3
+    id-b = proxy.t3
+    secret = 0x__T3_KEY__
+  }
+}

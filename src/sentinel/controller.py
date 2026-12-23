@@ -209,6 +209,8 @@ def isolate(reason, alert_ts=None, by=None):
             event("ISOLATION " + ("COMPLETE" if ok else "PARTIAL" if DB["isolated"] else "FAILED"),
                   reason=reason, by=by, fanout_ms=ms, alert_to_isolated_ms=e2e,
                   targets={n: r.get("ms", r.get("error")) for n, r in results.items()})
+            if any("lockdown" in ((r.get("detail") or {}).get("steps") or {}) for r in pulled.values()):
+                DB["db_locked"] = True  # the PC is stopping + locking its database: stays so until the admin key
             inc = DB["incidents"][-1] if DB["incidents"] and DB["incidents"][-1]["status"] == "open" else None
             if inc is not None and "isolation" not in inc:
                 inc["isolation"] = {"ms": e2e, "results": results}
@@ -405,7 +407,7 @@ def release(force=False):
         last = next((i for i in reversed(DB["incidents"]) if i.get("detached_at")), None)
         save()
     notify("backend_reattached" if not DB["isolated"] else "release_partial",
-           detached_for_s=int(time.time() - last["detached_at"]) if last else None,
+           detached_for_s=int(time.time() - last["detached_at"]) if last else None, db_locked=DB.get("db_locked", False),
            targets={n: r["ok"] for n, r in results.items()})
     return 200, {"released": not DB["isolated"], "results": results}
 
@@ -435,7 +437,7 @@ class H(JSONHandler):
             with lock:
                 return self.send_json(200, {"isolated": DB["isolated"], "isolating": DB["isolating"], "mode": mode(),
                                             "incidents": DB["incidents"][-20:], "events": DB["events"][-60:],
-                                            "bans": DB.get("bans", {}),
+                                            "bans": DB.get("bans", {}), "db_locked": DB.get("db_locked", False),
                                             "heartbeats": {n: int(time.time() - h["recv"]) for n, h in HB.items()}})
 
     def do_POST(self):
@@ -480,6 +482,8 @@ class H(JSONHandler):
             self.send_json(202, {"accepted": True})
             with lock:
                 event(h.get("kind", "health").upper().replace("_", " "), node=h.get("node"), down_for_s=h.get("down_for_s"))
+                if h.get("kind") in ("db_locked", "db_unlocked"):
+                    DB["db_locked"] = h["kind"] == "db_locked"
                 save()
             notify(h.get("kind", "health"), **{k: v for k, v in h.items() if k != "kind"})
             return
