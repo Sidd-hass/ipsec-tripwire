@@ -1,0 +1,9 @@
+{
+ "_comment": "Lockdown block for the REAL PC (isolation_agent.lockdown in /etc/sentinel/sentinel.json). services = start order (stopped in reverse). Add the app's service after mariadb when the app is deployed. admin_key_hash is set ON THE PC with: lockdown set-key (never put a key or hash in this file).",
+ "services": ["mariadb"],
+ "reboot": true,
+ "reboot_delay": 5,
+ "stop_timeout": 300,
+ "admin_key_hash": "",
+ "checks": {"mariadb": "mariadb-admin ping --silent"}
+}

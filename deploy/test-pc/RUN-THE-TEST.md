@@ -1,5 +1,9 @@
 # Run the test: real chain + test VM as the PC (start here after a Detach)
 
+> **Since 2026-12-24 the real PC itself runs this flow** (MariaDB + lock): see
+> [../uat/pc-lockdown/README.md](../uat/pc-lockdown/README.md). This page is for testing with the VM only. The VM is
+> now off t3 (step 11 done); to use it again, redo step 9 and `systemctl enable --now strongswan sentinel-isolation`.
+
 **Where you are:** you pressed Detach, so the chain is cut: middleware t2, proxy t2/t3 and the real PC's t3 are
 deleted. The VM `test-pc` is already set up (MariaDB, test API, nginx on 172.31.3.2:443, t3 config, Sentinel
 agent with your admin key's hash). The proxy already runs the new controller and Telegram relay.

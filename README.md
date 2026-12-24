@@ -19,6 +19,7 @@ users ─► frontend ─► MIDDLEWARE ══t2══ PROXY ══t3══ PC �
 | [UAT-SETUP.md](UAT-SETUP.md) | Everything that was set up on the UAT servers, step by step: tunnels, firewalls, the nginx chain, alerts, the kill switch, restore and checks |
 | [DEMO.md](DEMO.md) | Demo script for showing the setup: what to run where, and the expected result |
 | [CHANGELOG.md](CHANGELOG.md) | Every change, when, which files, which servers |
+| [deploy/uat/pc-lockdown/README.md](deploy/uat/pc-lockdown/README.md) | **Real PC (live):** MariaDB, the database lock on Detach, admin key (`set-key`), restore + unlock, DB test, runtime snapshots |
 | [deploy/test-pc/SETUP-FROM-SCRATCH.md](deploy/test-pc/SETUP-FROM-SCRATCH.md) | Build the test VM `test-pc` (plays the PC: MariaDB, test API, t3, Sentinel with the database lock) |
 | [deploy/test-pc/RUN-THE-TEST.md](deploy/test-pc/RUN-THE-TEST.md) | The new Detach flow on the real chain with the VM: reboot, backend + DB locked, unlock with the admin key |
 | [deploy/test-pc/MANUAL-TEST.md](deploy/test-pc/MANUAL-TEST.md) | The same flow offline (laptop controller in Docker, no real servers) |

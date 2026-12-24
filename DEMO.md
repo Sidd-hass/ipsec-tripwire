@@ -450,6 +450,24 @@ mistake, an attacker **without root**, and anyone with only Telegram, the contro
 stop someone with **root on the PC** (they can set a new key or read the files); *"a lost key = data unreadable"*
 would need disk or database encryption. Keep the key in the password manager plus one sealed backup copy.
 
+## 14. Live on the REAL PC (since 2026-12-24)
+The flow from steps 11-13 now runs on the real PC itself: MariaDB 10.6 (localhost only, database `appdb`, user
+`dtuser`), locked on Detach, reboot, unlock with the admin key. Full guide and files:
+[deploy/uat/pc-lockdown/README.md](deploy/uat/pc-lockdown/README.md). Demo (about 3 minutes):
+
+| # | Do | Expect |
+|---|---|---|
+| 1 | `./sentinel status` | all OK, kill switch connected; `ssh pc 'cd /opt/sentinel && SENTINEL_CONFIG=/etc/sentinel/sentinel.json python3 -m sentinel.lockdown status'` → `"locked": false`, mariadb `active/enabled` |
+| 2 | Press **Detach** in Telegram | ISOLATION COMPLETE in ~0.5 s, *🔒 database locked … rebooting*; the PC is unreachable ~15 s |
+| 3 | `ssh pc 'systemctl is-active mariadb; systemctl start mariadb; systemctl is-active mariadb'` | `inactive` twice: the start is refused |
+| 4 | `./sentinel restore` (T2 + T3 keys) | *OK: dev2 answers 200*; MariaDB still `inactive` |
+| 5 | On the PC: `... python3 -m sentinel.lockdown unlock` (admin key) | `UNLOCKED: mariadb: running` |
+| 6 | `test_appdb.py` (README step 4) | `ALL OK`, the rows from before are still there |
+
+Tested 2026-12-24: locked in 1.06 s, clean InnoDB shutdown, reboot 5 s later, back in 14 s still locked, restore kept
+it locked, unlock with the key, data intact. Only `mariadb` is locked so far; the app's service is added once the
+app runs on the PC. Telegram admins (may press Detach and mute): `TELEGRAM_ADMIN_IDS` on the proxy, now 2 people.
+
 ## If something goes wrong
 - **Step 3: no packets.** Reload the page during the 15 seconds, or raise `timeout` to 30.
 - **Step 7 or 8: no alert.** On the server that should see it, run
