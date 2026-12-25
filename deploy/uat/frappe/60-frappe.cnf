@@ -1,0 +1,13 @@
+# MariaDB settings Frappe needs (real PC). Install: /etc/mysql/mariadb.conf.d/60-frappe.cnf, then restart mariadb.
+# The localhost-only setting stays in 99-sentinel-local.cnf.
+[mysqld]
+character-set-client-handshake = FALSE
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+innodb_file_per_table = 1
+# about 1/4 of the PC's 8 GB RAM; Frappe, Redis and the workers need the rest
+innodb_buffer_pool_size = 2G
+max_allowed_packet = 256M
+
+[mysql]
+default-character-set = utf8mb4

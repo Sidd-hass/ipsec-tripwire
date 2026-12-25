@@ -1,5 +1,8 @@
 # Sentinel UAT: tunnel chain setup (as built, 2026-12-18)
 
+> **Current state (2026-12-25):** see [deploy/uat/CURRENT-STATE.md](deploy/uat/CURRENT-STATE.md). Since 2026-12-24 the PC runs Frappe v16 itself (site `app-erp`); the Frappe Cloud dev2 mentioned below is no longer used, and the PC's lock covers nginx + the Frappe app + MariaDB.
+
+
 This is what was run on the UAT servers, in order, so the setup can be checked or rebuilt.
 Everything was done by hand on each server as root. The tunnel keys are not in this file: they
 are kept only in the admin's password manager.
@@ -327,7 +330,7 @@ Measured on 2026-12-18:
    python3 deploy/uat/make_uat.py
    cd build/uat
    scp -r proxy/* root@<proxy>:/root/sentinel-uat/      # same for middleware/* and pc/*
-   scp ~/sentinel/build/telegram.env root@<proxy>:/root/sentinel-uat/telegram.env
+   scp ~/sentinel/build/uat/telegram.env root@<proxy>:/root/sentinel-uat/telegram.env
    ```
 2. Install Suricata on all three. The values per server are below.
    ```bash
@@ -506,7 +509,7 @@ Steps (each checked before the next):
    - write `t1.conf` (the dialler), `swanctl --initiate --child t1-child`, then `ping 172.31.1.1`.
 4. **Middleware:**
    - iptables: `-A INPUT -i ipsec-t1 -d 172.31.1.2 -p tcp --dport 443 -j ACCEPT`, then `netfilter-persistent save`;
-   - nginx: install `deploy/uat/nginx/middleware-app.conf` (the transition version; backup `/root/app.conf.before-t1`).
+   - nginx: install the transition version of the middleware app.conf (since replaced by `deploy/uat/nginx/middleware-app-final.conf`; backup `/root/app.conf.before-t1`).
    - Test from the frontend: `curl -s http://172.31.1.2:443/api/method/ping` → pong.
 5. **Frontend (the live switch):**
    ```bash

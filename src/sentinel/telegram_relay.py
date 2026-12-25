@@ -6,7 +6,7 @@
    detects, bans and records everything; the Detach flow and every serious alert are always sent.
  * buttons under attack alerts: [Detach backend] -> "are you sure?" -> controller cuts the backend off.
    Only Telegram users listed in TELEGRAM_ADMIN_IDS may press them. Telegram can detach, never reconnect.
-Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ADMIN_IDS   (see build/telegram.env)"""
+Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ADMIN_IDS   (see build/uat/telegram.env)"""
 import html, json, os, threading, time, urllib.parse, urllib.request
 from datetime import datetime
 from .common import JSONHandler, config, log, serve

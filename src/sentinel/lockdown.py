@@ -19,7 +19,11 @@ The ONLY way back is the admin key:   python3 -m sentinel.lockdown unlock   (key
 Bringing the tunnels back (./sentinel restore) does NOT unlock the database: that is a separate, deliberate step.
 
 Not encryption: root on this server can still remove the lock rule by hand. The watchdog undoes that and reports it,
-and the admin key is the only proper unlock path."""
+and the admin key is the only proper unlock path.
+
+Real PC (2026-12-25): services = mariadb, supervisor (the whole Frappe app), nginx (every web listener). The process
+guard (guard_users = frappe, mysql) also stops anything of those users started BY HAND outside systemd, at lock time
+and every few seconds while locked."""
 import getpass, hashlib, hmac, json, os, secrets, subprocess, sys, threading, time
 from .common import config, log
 
@@ -134,6 +138,56 @@ def rules_in_place(svc):
     return os.path.exists(flag_file()) and os.path.exists(dropin_path(svc))
 
 
+# ---------------- process guard ----------------
+# The unit lock stops systemd from starting a service, but a person could still start the app or the database by
+# hand, outside systemd (as the frappe user: gunicorn, `bench start`, redis-server; as root: mysqld). While locked,
+# NO process of the guarded users (config "guard_users", e.g. ["frappe", "mysql"]) may run: they get SIGTERM, then
+# SIGKILL after "guard_grace" seconds (mysqld shuts down cleanly on SIGTERM).
+def stray_pids():
+    """[(user, pid)] of running processes owned by the guarded users."""
+    out = []
+    for u in cfg().get("guard_users", []):
+        try:
+            p = subprocess.run(["pgrep", "-u", u], capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            L.error("guard: pgrep -u %s failed: %s", u, e)
+            continue
+        out += [(u, int(x)) for x in p.stdout.split() if x.isdigit()]   # pgrep exits 1 when none: fine
+    return out
+
+
+def _signal(pids, sig):
+    for _, pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def kill_strays(grace=None):
+    """Stop every process of the guarded users. Returns {user: count found}. Waits for SIGTERM, then SIGKILLs."""
+    found = stray_pids()
+    if not found or config().get("dry_run"):
+        return _count(found)
+    grace = cfg().get("guard_grace", 30) if grace is None else grace
+    _signal(found, 15)
+    end = time.time() + grace
+    while time.time() < end and stray_pids():
+        time.sleep(1)
+    left = stray_pids()
+    if left:
+        L.error("guard: still running after %d s, SIGKILL: %s", grace, left)
+        _signal(left, 9)
+    return _count(found)
+
+
+def _count(pids):
+    c = {}
+    for u, _ in pids:
+        c[u] = c.get(u, 0) + 1
+    return c
+
+
 def lock(reason="detach", reboot=True):
     """Lock the services (rule first, then stop + disable), then (optionally) reboot. Returns a step summary."""
     c = cfg()
@@ -153,6 +207,9 @@ def lock(reason="detach", reboot=True):
     for s in reversed(services):                 # stop the backend before the database (clean MariaDB shutdown)
         ok, msg = sh(["systemctl", "disable", "--now", s], timeout=c.get("stop_timeout", 300))
         out.append(f"{s}: {'stopped+locked' if ok else 'FAILED ' + msg}")
+    strays = kill_strays()                       # anything of the app/db users still running outside systemd
+    if strays:
+        out.append("stopped outside systemd: " + ", ".join(f"{u} x{n}" for u, n in strays.items()))
     # NEVER reboot while the database is still writing: wait until every service has really stopped (MariaDB has
     # flushed and closed its files). If one doesn't stop in time, skip the reboot: the tunnels are already cut and
     # the services are locked, so the server is isolated anyway.
@@ -205,6 +262,9 @@ def enforce(report=True):
         if active in ("active", "activating", "reloading") or en == "enabled":
             sh(["systemctl", "disable", "--now", s], timeout=cfg().get("stop_timeout", 300))
             fixed.append(f"{s} (was {active}/{en})")
+    strays = kill_strays()
+    if strays:
+        fixed.append("started by hand, stopped: " + ", ".join(f"{u} processes x{n}" for u, n in strays.items()))
     if fixed:
         text = ", ".join(fixed)
         L.error("LOCK BREACH: changed without the admin key, locked again: %s", text)
