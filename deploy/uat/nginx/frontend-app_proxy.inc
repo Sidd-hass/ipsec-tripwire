@@ -1,4 +1,3 @@
-# Frontend: /etc/nginx/app_proxy.inc  (unchanged by t1: it only names the upstream from app-pos.conf)
 proxy_pass http://app_middleware;
 proxy_set_header Host $host;
 proxy_set_header X-Real-IP $remote_addr;

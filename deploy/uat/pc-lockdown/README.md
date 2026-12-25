@@ -31,8 +31,8 @@ None of them can replace another. Keep all of them in the password manager.
   rights on `appdb` only. MariaDB `root` = socket login (system root, no password).
 - The DB password is only in the laptop file `build/uat/appdb.cnf` (private, git-ignored) and, hashed, in MariaDB.
   The PC keeps no plain copy.
-- Locked services: `mariadb`. Add the app's service after it when the app is deployed (see below).
-- Telegram admins: in `TELEGRAM_ADMIN_IDS` of `/etc/sentinel/telegram.env` on the proxy (and `build/telegram.env`).
+- Locked services: `mariadb`, `supervisor`, `nginx` + process guard (live since 2026-12-25, see below).
+- Telegram admins: in `TELEGRAM_ADMIN_IDS` of `/etc/sentinel/telegram.env` on the proxy (and `build/uat/telegram.env`).
 
 ## Install from scratch (as done on 2026-12-24)
 
@@ -85,12 +85,34 @@ while locked), then unlock with the new key. Telegram reports every key change (
 **"uat-proxy reported an error" during restore:** usually harmless: the proxy's own t2 reconnect got there first
 and the restore's request was refused as a duplicate. Step 4 of the restore is the real check.
 
-## When the app is deployed
+## Frappe app + nginx in the lock (installed and Detach-tested 2026-12-25)
 
-1. Give the app its own copy of the DB login (readable only by the app's user).
-2. Add its service to `lockdown.json` after `mariadb` (and a health check under `checks`), e.g.
-   `"services": ["mariadb", "frappe-web"]`, then re-run `install-lockdown.sh` (PC not isolated). The key stays.
-3. Test once: Detach → restore → unlock → the app comes back after MariaDB.
+Frappe runs under **supervisor** (web, socketio, workers, scheduler and its own redis), so the lock covers:
+
+| Order (start) | Service | What it stops | Health check on unlock |
+|---|---|---|---|
+| 1 | `mariadb` | the database | `mariadb-admin ping` |
+| 2 | `supervisor` | the whole Frappe app | `/api/method/ping` on 127.0.0.1:8000 |
+| 3 | `nginx` | every web listener: tunnel t3 and the temporary public one (198.51.100.40:80) | ping through 172.31.3.2:443 |
+
+Detach stops them in reverse (nginx → app → database), then reboots. After the reboot and after `./sentinel restore`
+all three stay stopped until the admin key. `unlock` starts database → app → nginx and checks each one.
+
+**Process guard** (`guard_users`: frappe, mysql): the unit lock stops systemd, but someone could start the app by
+hand (`bench start`, gunicorn, redis as frappe) or `mysqld` directly. While locked, every process of those users is
+stopped (SIGTERM, SIGKILL after 30 s), at lock time and every 5 s by the watchdog, and Telegram is told. So while
+locked even `su - frappe` shells are closed: inspect files as root instead.
+
+Root on the PC can still undo it by hand (it is not encryption): the watchdog re-locks within 5 s and reports it.
+**Revoke frappe's temporary sudo** (`rm /etc/sudoers.d/90-frappe-temp`), or frappe can do the same.
+
+Install (PC on t3, **not isolated**; restarts only the Sentinel agents, no reboot, the admin key stays):
+```bash
+S=$(mktemp -d); (cd src && tar --exclude=__pycache__ -czf $S/sentinel.tgz sentinel)
+cp deploy/uat/pc-lockdown/{lockdown.json,install-lockdown.sh} $S/ && scp $S/* pc:/root/pc-lockdown/
+ssh pc 'cd /root/pc-lockdown && bash install-lockdown.sh'  # "database lockdown armed for mariadb, supervisor, nginx"
+```
+Then test once: Detach → check all three stopped + `su - frappe -c "sleep 60"` is killed → restore → unlock.
 
 ## Before a reboot / for rollback
 
